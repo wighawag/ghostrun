@@ -1,0 +1,42 @@
+[package]
+name = "ghostrun"
+version = "0.1.0"
+edition = "2024"
+description = "Run a package.json script the way pnpm run does, then become the command: no package manager process left running"
+keywords = ["pnpm", "npm", "scripts", "exec", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+readme = "README.md"
+license = "AGPL-3.0-only"
+repository = "https://github.com/wighawag/ghostrun"
+homepage = "https://github.com/wighawag/ghostrun#readme"
+exclude = ["/acceptance", "/bin", "/npm", "/scripts", "/.github", "/spec"]
+
+[lib]
+name = "ghostrun"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ghostrun"
+path = "src/main.rs"
+
+[[bin]]
+name = "grun"
+path = "src/bin/grun.rs"
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_Console", "Win32_Foundation"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+# The profile that 'dist' builds release binaries with
+[profile.dist]
+inherits = "release"

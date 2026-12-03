@@ -1,0 +1,154 @@
+//! ghostrun: run a `package.json` script the way `pnpm run` does, then become the
+//! command. See spec/ghostrun.md.
+
+pub mod elide;
+pub mod env;
+mod exec;
+pub mod manifest;
+pub mod plan;
+pub mod quote;
+pub mod settings;
+
+use std::path::PathBuf;
+
+const USAGE: &str = "\
+Usage: grun [-C <dir> | --dir <dir> | --filter <path>] <script> [args...]
+       grun [-C <dir>]        list the package's scripts
+       grun --help | --version
+
+Runs a package.json script the way `pnpm run` does (PATH, npm_* variables,
+pre/post scripts, `sh -c`), then replaces itself with the command: no package
+manager process stays alive. Everything after the script name, `--` included,
+is passed to the script. `ghostrun` is the same command.
+
+  -C, --dir <dir>     the package in <dir> instead of the current directory
+  --filter <path>     the same, pnpm's spelling (a path: ./x, ../x)
+  -h, --help          this help
+  -V, --version       the version
+";
+
+struct Cli {
+    dir: Option<String>,
+    script: Option<String>,
+    args: Vec<String>,
+}
+
+enum Parsed {
+    Run(Cli),
+    Help,
+    Version,
+}
+
+fn parse(argv: Vec<String>) -> Result<Parsed, String> {
+    let mut dir = None;
+    let mut it = argv.into_iter();
+    while let Some(a) = it.next() {
+        let (opt, inline) = match a.split_once('=') {
+            Some((o, v)) if o.starts_with("--") => (o.to_string(), Some(v.to_string())),
+            _ => (a.clone(), None),
+        };
+        match opt.as_str() {
+            "-h" | "--help" => return Ok(Parsed::Help),
+            "-V" | "--version" => return Ok(Parsed::Version),
+            "-C" | "--dir" | "--filter" => {
+                if dir.is_some() {
+                    return Err("only one of -C, --dir, --filter, once".into());
+                }
+                let v = match inline {
+                    Some(v) => v,
+                    None => it
+                        .next()
+                        .ok_or_else(|| format!("{opt} needs a directory"))?,
+                };
+                if v.is_empty() {
+                    return Err(format!("{opt} needs a directory"));
+                }
+                if opt == "--filter" && !elide::is_path_selector(&v) {
+                    return Err(format!(
+                        "--filter {v}: only a path selector is supported (./dir or ../dir); use pnpm for name or dependency selectors"
+                    ));
+                }
+                dir = Some(v);
+            }
+            o if o.starts_with('-') && o.len() > 1 => return Err(format!("unknown option {o}")),
+            _ => {
+                return Ok(Parsed::Run(Cli {
+                    dir,
+                    script: Some(a),
+                    args: it.collect(),
+                }));
+            }
+        }
+    }
+    Ok(Parsed::Run(Cli {
+        dir,
+        script: None,
+        args: Vec::new(),
+    }))
+}
+
+/// The whole command line; `name` is the command's name for messages.
+pub fn main(name: &str) -> ! {
+    let argv: Vec<String> = match std::env::args_os()
+        .skip(1)
+        .map(|a| a.into_string())
+        .collect()
+    {
+        Ok(v) => v,
+        Err(_) => fail(name, 2, "arguments must be valid UTF-8"),
+    };
+    let cli = match parse(argv) {
+        Ok(Parsed::Help) => {
+            print!("{USAGE}");
+            std::process::exit(0)
+        }
+        Ok(Parsed::Version) => {
+            println!("ghostrun {}", env!("CARGO_PKG_VERSION"));
+            std::process::exit(0)
+        }
+        Ok(Parsed::Run(cli)) => cli,
+        Err(e) => fail(name, 2, &format!("{e}\n\n{USAGE}")),
+    };
+
+    let cwd = match std::env::current_dir() {
+        Ok(d) => d,
+        Err(e) => fail(name, 1, &format!("no current directory: {e}")),
+    };
+    let pkg_dir: PathBuf = match &cli.dir {
+        Some(d) => plan::normalize(&cwd.join(d)),
+        None => cwd.clone(),
+    };
+
+    let Some(script) = cli.script else {
+        match manifest::Manifest::load(&pkg_dir) {
+            Ok(m) => {
+                for (k, v) in m.scripts() {
+                    println!("  {k}\n    {v}");
+                }
+                std::process::exit(0)
+            }
+            Err(e) => fail(name, 1, &e),
+        }
+    };
+
+    let stages = match plan::plan(
+        &pkg_dir,
+        &script,
+        &cli.args,
+        &cwd,
+        &env::Env::from_process(),
+    ) {
+        Ok(s) => s,
+        Err(plan::PlanError::NotFound(e)) => fail(name, 1, &e),
+        Err(plan::PlanError::Refused(e)) => fail(name, 2, &e),
+    };
+    match exec::run(stages) {
+        Ok(code) => std::process::exit(code),
+        Err(e) => fail(name, 127, &e),
+    }
+}
+
+fn fail(name: &str, code: i32, msg: &str) -> ! {
+    eprintln!("{name}: {msg}");
+    std::process::exit(code)
+}

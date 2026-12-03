@@ -1,0 +1,213 @@
+//! Running the stages: every stage but the last as a child, the last one exec'd
+//! (Unix) or spawned and waited for (Windows) (spec 3.4).
+
+use crate::plan::Stage;
+use std::process::{Command, ExitStatus};
+
+fn shell_command(stage: &Stage) -> Command {
+    let mut cmd;
+    #[cfg(unix)]
+    {
+        // `sh` from the stage's PATH, as Node's spawn finds it for pnpm
+        let sh = crate::env::which("sh", stage.env.path()).unwrap_or_else(|| "/bin/sh".into());
+        cmd = Command::new(sh);
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.arg0("sh");
+        }
+        cmd.arg("-c").arg(&stage.line);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let comspec = stage
+            .env
+            .get("ComSpec")
+            .map(|s| s.to_os_string())
+            .unwrap_or_else(|| "cmd".into());
+        cmd = Command::new(comspec);
+        cmd.raw_arg("/d /s /c").raw_arg(&stage.line);
+    }
+    cmd.current_dir(&stage.dir)
+        .env_clear()
+        .envs(stage.env.iter());
+    cmd
+}
+
+/// Runs the stages; returns only on a failure to start one (the error message), or
+/// on Windows with the last stage's status.
+pub fn run(stages: Vec<Stage>) -> Result<i32, String> {
+    let Some((last, before)) = stages.split_last() else {
+        return Ok(0);
+    };
+    for stage in before {
+        let status = spawn_and_wait(stage)?;
+        if !status.success() {
+            finish(status);
+        }
+    }
+    exec_last(last)
+}
+
+fn spawn_and_wait(stage: &Stage) -> Result<ExitStatus, String> {
+    relay::arm();
+    let mut child = match shell_command(stage).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            relay::disarm();
+            return Err(format!(
+                "cannot start the shell for \"{}\": {e}",
+                stage.line
+            ));
+        }
+    };
+    relay::child(child.id());
+    let status = child.wait().map_err(|e| e.to_string());
+    relay::disarm();
+    status
+}
+
+#[cfg(unix)]
+fn exec_last(stage: &Stage) -> Result<i32, String> {
+    use std::os::unix::process::CommandExt;
+    let err = shell_command(stage).exec();
+    Err(format!(
+        "cannot execute the shell for \"{}\": {err}",
+        stage.line
+    ))
+}
+
+#[cfg(windows)]
+fn exec_last(stage: &Stage) -> Result<i32, String> {
+    let status = spawn_and_wait(stage)?;
+    finish(status)
+}
+
+/// Ends ghostrun the way the stage ended: the same exit status, or on Unix the same
+/// signal.
+fn finish(status: ExitStatus) -> ! {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            unsafe {
+                libc::signal(sig, libc::SIG_DFL);
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, sig);
+                libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+                libc::kill(libc::getpid(), sig);
+            }
+            std::process::exit(128 + sig);
+        }
+    }
+    std::process::exit(status.code().unwrap_or(1))
+}
+
+#[cfg(unix)]
+mod relay {
+    //! While a child stage runs, SIGINT, SIGTERM, SIGHUP and SIGQUIT sent to ghostrun
+    //! are passed on to it (as pnpm does), and ghostrun goes on waiting. A signal
+    //! ghostrun was started with ignored (`nohup`, a background job) stays ignored,
+    //! for the child and for the stage exec'd after it.
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    static CHILD: AtomicI32 = AtomicI32::new(0);
+    /// a signal that came while no child pid was set
+    static PENDING: AtomicI32 = AtomicI32::new(0);
+    const SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+    /// the dispositions replaced by `arm`, restored by `disarm`
+    static SAVED: Mutex<Vec<(libc::c_int, libc::sigaction)>> = Mutex::new(Vec::new());
+
+    extern "C" fn handler(sig: libc::c_int) {
+        let pid = CHILD.load(Ordering::SeqCst);
+        if pid > 0 {
+            unsafe {
+                libc::kill(pid, sig);
+            }
+        } else {
+            PENDING.store(sig, Ordering::SeqCst);
+        }
+    }
+
+    /// Before spawning: catch the signals that are not ignored.
+    pub fn arm() {
+        CHILD.store(0, Ordering::SeqCst);
+        PENDING.store(0, Ordering::SeqCst);
+        let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+        saved.clear();
+        for sig in SIGNALS {
+            unsafe {
+                let mut old: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(sig, std::ptr::null(), &mut old);
+                if old.sa_sigaction == libc::SIG_IGN {
+                    continue;
+                }
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = handler as *const () as usize;
+                sa.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut sa.sa_mask);
+                libc::sigaction(sig, &sa, std::ptr::null_mut());
+                saved.push((sig, old));
+            }
+        }
+    }
+
+    /// After spawning: relay to this pid, including a signal caught meanwhile.
+    pub fn child(pid: u32) {
+        CHILD.store(pid as i32, Ordering::SeqCst);
+        let sig = PENDING.swap(0, Ordering::SeqCst);
+        if sig > 0 {
+            unsafe {
+                libc::kill(pid as i32, sig);
+            }
+        }
+    }
+
+    /// After the child ended: the previous dispositions back; a signal that came
+    /// after the child ended is now delivered to ghostrun itself.
+    pub fn disarm() {
+        CHILD.store(0, Ordering::SeqCst);
+        let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+        for (sig, old) in saved.drain(..) {
+            unsafe {
+                libc::sigaction(sig, &old, std::ptr::null_mut());
+            }
+        }
+        let sig = PENDING.swap(0, Ordering::SeqCst);
+        if sig > 0 {
+            unsafe {
+                libc::raise(sig);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod relay {
+    //! The console sends Ctrl+C to every process attached to it, the command
+    //! included: ghostrun only ignores it and waits for the command's status. A
+    //! handler that returns TRUE, not the NULL-handler form, whose "ignore Ctrl+C"
+    //! flag child processes would inherit.
+    use windows_sys::Win32::Foundation::BOOL;
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+
+    unsafe extern "system" fn ignore(_ctrl_type: u32) -> BOOL {
+        1
+    }
+
+    pub fn arm() {
+        unsafe {
+            SetConsoleCtrlHandler(Some(ignore), 1);
+        }
+    }
+
+    pub fn child(_pid: u32) {}
+
+    pub fn disarm() {
+        unsafe {
+            SetConsoleCtrlHandler(Some(ignore), 0);
+        }
+    }
+}

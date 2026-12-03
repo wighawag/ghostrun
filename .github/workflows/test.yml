@@ -1,0 +1,91 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      # pnpm 10 too, as a second comparator (PNPM10_CMD)
+      - run: npm install --prefix "$RUNNER_TEMP/pnpm10" pnpm@10
+      # the native binary (rust-toolchain.toml: stable, rustfmt, clippy)
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo build --release
+      # the acceptance suite, against target/release/grun, compared with pnpm 11 and 10
+      - run: node --test acceptance/*.test.mjs
+        env:
+          PNPM10_CMD: ${{ runner.temp }}/pnpm10/node_modules/.bin/pnpm
+      # the static Linux binaries that are released (musl)
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --release --target x86_64-unknown-linux-musl
+          file target/x86_64-unknown-linux-musl/release/grun
+      - if: runner.os == 'Linux'
+        run: node --test acceptance/*.test.mjs
+        env:
+          GRUN_CMD: target/x86_64-unknown-linux-musl/release/grun
+      - if: runner.os == 'Linux'
+        run: bash scripts/test-npm-packages.sh
+        env:
+          GHOSTRUN_TARGET_DIR: target/x86_64-unknown-linux-musl/release
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: cargo build --release
+      - run: cargo test
+      # a smoke test (D5): spawn and wait through cmd.exe, pnpm's JSON quoting, the
+      # npm_* variables, the exit status, pre/post, an elided nested pnpm call
+      - name: smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="$PWD/target/release"
+          cd "$(mktemp -d)"
+          mkdir -p packages/a
+          printf 'packages:\n  - packages/*\n' > pnpm-workspace.yaml
+          cat > package.json <<'JSON'
+          {"name":"ws","version":"1.0.0","scripts":{"a:args":"pnpm --filter ./packages/a args"}}
+          JSON
+          cat > packages/a/package.json <<'JSON'
+          {"name":"@x/a","version":"0.1.0","scripts":{
+            "args":"node -e \"console.log(JSON.stringify(process.argv.slice(1)))\"",
+            "name":"node -e \"console.log(process.env.npm_package_name + ' ' + process.env.npm_lifecycle_event)\"",
+            "fail":"exit 3",
+            "seq":"echo main","preseq":"echo pre","postseq":"echo post"}}
+          JSON
+          out=$("$bin/grun.exe" -C packages/a args 'a b' 'q"x')
+          echo "args: $out"
+          test "$out" = '["a b","q\"x"]'
+          out=$("$bin/grun.exe" -C packages/a name)
+          test "$out" = "@x/a name"
+          set +e; "$bin/grun.exe" -C packages/a fail; status=$?; set -e
+          test "$status" = 3
+          out=$("$bin/grun.exe" -C packages/a seq | tr -d '\r' | tr '\n' ' ')
+          test "$out" = "pre main post "
+          out=$("$bin/grun.exe" a:args x)
+          test "$out" = '["x"]'
+          out=$("$bin/ghostrun.exe" --version)
+          echo "$out"

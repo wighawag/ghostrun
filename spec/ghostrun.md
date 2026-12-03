@@ -1,0 +1,149 @@
+# ghostrun: specification
+
+ghostrun runs a `package.json` script the way `pnpm run` does, then replaces itself with the command (`execve`), so no package-manager process stays alive. One binary, two command names: `grun` and `ghostrun` (the second for shells where `grun` is ANTLR's alias).
+
+Status: implemented in 0.1.0 (unreleased). Section 2 is measured; section 3 is the behaviour ghostrun implements; section 4 records the human's decisions.
+
+## 1. Why
+
+A zellij pane of the template tree's dev stack runs `pnpm contracts:node:local`, whose script is `pnpm run --filter ./contracts node:local`: two pnpm processes (about 145 MB RSS each, measured below) stay alive for the life of the pane, idle. jolly-roger's stack has 34 pnpm processes, about 4.4 GB RSS / 2.5 GB PSS (jolly-roger `docs/plans/local-dev.md`, LD16 "Idle memory"). ldenv 0.8 already execs into its command; ghostrun removes the pnpm layers in front of it.
+
+Measured with ghostrun 0.1.0 (2026-12-03) on one jolly-roger checkout (`main` 5ba94150, a throwaway worktree with its own localup port block 36213 to 36216, removed after), each pane's root script started on its own in a new session, idle after 25 to 30 s, RSS and PSS summed over the session from `/proc/<pid>/smaps_rollup`:
+
+| Pane (root script) | with `pnpm` | with `grun` |
+| --- | --- | --- |
+| `contracts:node:local` (hardhat node through ldenv) | 5 processes, 849 MB RSS / 581 MB PSS | 1 process (hardhat, in grun's pid), 295 / 239 |
+| `web:check:watch` (svelte-check) | 5 processes, 1882 / 1602 | 1 process, 1271 / 1203 |
+| `contracts:compile:watch` (as-soon) | 6 processes, 636 / 375 | 2 (as-soon and a zombie `sh` of its own), 88 / 38 |
+
+The pnpm layers are 4 processes per pane, not 2: the checkout pins `packageManager: pnpm@10.28.1`, so each `pnpm` (11.25.0 here) starts a pnpm 10.28.1 child and waits for it. About 550 to 610 MB RSS / 340 to 400 MB PSS per pane, which over the stack's 8 panes matches the 4.4 GB RSS of LD16. After `kill` of the session, nothing was left in either case.
+
+## 2. What pnpm and npm do (measured 2026-12-03)
+
+Versions: pnpm 10.28.1, pnpm 11.25.0, npm 11.17.0, Node 24.19.0, Linux x64 (NixOS, `/bin/sh` is bash 5.3). Fixture: a workspace (`pnpm-workspace.yaml`, root `ws-root`) with `packages/a` (`@x/a`), a script that dumps its argv, cwd and full environment, diffed against the same dump run without a package manager. pnpm's code was read in pnpm 11.25.0's `dist/pnpm.mjs` (`@pnpm/npm-lifecycle` 1100.1.0, `shlex` 3.0.0) to confirm each rule.
+
+### 2.1 Which package, which script
+
+- `pnpm run <script>` uses the `package.json` in the current directory; it does NOT search parent directories (pnpm 11: `ERR_PNPM_NO_IMPORTER_MANIFEST_FOUND`). `-C <dir>` / `--dir <dir>` and `--filter <path>` select another package; the script's cwd is that package's directory.
+- `--filter ./x` selects exactly the workspace project in `x` (pnpm 10 and 11): not the projects under it (a workspace project at `packages/a/sub` is not run by `--filter ./packages/a`), and nothing at all, status 0 ("No projects matched"), when `x` is not a project (`--filter ./packages`). `--filter .` from the root selects the root project only.
+- A missing script: exit status 1 (`ERR_PNPM_NO_SCRIPT`), all three.
+- `start` without a `start` script runs `node server.js` when `server.js` exists in pnpm's own cwd (pnpm).
+- A stage whose text is exactly `npx only-allow pnpm` is skipped, whatever its name (pnpm 11 `runLifecycleHook`: `if (m.scripts[stage] === "npx only-allow pnpm" || !m.scripts[stage]) return false`).
+
+### 2.2 Arguments
+
+- Everything after the script name is appended to the script line, each argument quoted by `shlex.quote` and joined by spaces: unchanged if it matches `^[A-Za-z0-9_@%+=:,./-]+$`, `''` if empty, otherwise single-quoted with each run of `'` written as `'"'''"'` style (`'it'"'"'s'`), then a leading or trailing `''` removed. Measured: `'a b' '$HOME' 'it'"'"'s' '' '*' 'a"b' 'x<newline>y' --flag=1 -x 'é' '\' '!' '#c' '~' a=b`, and the command received exactly the original strings.
+- `--` is passed through as an argument (pnpm 10 and 11: `pnpm run dump -- x` gives argv `["--","x"]`). npm strips it, and npm also swallows unknown `--flag=` arguments as its own config (`--flag=1` arrived as `1`, `-x` vanished).
+- On Windows pnpm quotes each argument with `JSON.stringify` instead (read, not measured).
+
+### 2.3 The shell
+
+- The line runs as `sh -c <line>` on Unix, `sh` looked up in PATH (pnpm `@pnpm/npm-lifecycle`: `sh`, `-c`; `script-shell` overrides it; `shell-emulator` uses `@yarnpkg/shell` instead). On Windows: `%ComSpec%` or `cmd`, flags `/d /s /c`, verbatim arguments.
+- The shell itself often execs the last command: measured with bash 5.3 and dash 0.5.13.3, `sh -c` leaves only the command for `cmd`, `a && cmd`, `VAR=x cmd`, `cd d && cmd`; the shell stays as a parent for `cmd || x` and `cmd; x`. So under pnpm the tree of `pnpm a:sleep` (root script `pnpm --filter ./packages/a sleep`, inner `sleep 300`) is `node pnpm` (146 MB RSS), `node pnpm` (143 MB), `sleep`: no `sh` in it.
+
+### 2.4 The environment
+
+Set by pnpm 10 and 11 (and npm, except where noted), for the script `dump` of `@x/a`:
+
+| Variable | Value |
+| --- | --- |
+| `PATH` | `<pkg>/node_modules/.bin`, pnpm's `dist/node-gyp-bin`, `<workspace root>/node_modules/.bin` (only in a workspace, only the root: not `packages/node_modules/.bin`), then the original PATH. A package inside `node_modules` adds the `.bin` of each enclosing `node_modules` level. npm instead adds every ancestor's `node_modules/.bin` up to `/`, then its own `node-gyp-bin`. |
+| `npm_package_name`, `npm_package_version` | from `package.json` |
+| `npm_package_config_*`, `npm_package_engines_*`, `npm_package_bin_*` | flattened from those objects (nested keys joined by `_`, every non-alphanumeric character of the key made `_`); every other field (description, dependencies, repository, ...) is NOT exported, in pnpm and npm alike. A value containing a newline is JSON-encoded; booleans and numbers become strings. |
+| `npm_package_json` | absolute path of the package's `package.json` |
+| `npm_lifecycle_event` | the script name |
+| `npm_lifecycle_script` | the script line with the appended arguments (pnpm; npm: without them) |
+| `npm_command` | `run-script` |
+| `INIT_CWD` | the directory pnpm was started in (always overwritten: an inherited `INIT_CWD=/foo` is replaced). With `--filter ./packages/a` or `-C packages/a` from the root it is the root. In a nested `pnpm` call inside a script it is that inner pnpm's cwd. |
+| `PNPM_SCRIPT_SRC_DIR` | the package directory (pnpm only) |
+| `NODE`, `npm_node_execpath` | an inherited `NODE`, else the Node running pnpm |
+| `npm_execpath` | pnpm's own entry (pnpm 10: `.../pnpm/bin/pnpm.cjs`; pnpm 11 from nix: `/run/current-system/sw/bin/pnpm`) |
+| `npm_config_user_agent` | `pnpm/11.25.0 npm/? node/v24.19.0 linux x64` |
+| `npm_config_node_gyp` | pnpm's bundled node-gyp |
+| `pnpm_config_verify_deps_before_run` | `false` (so nested pnpm calls skip the dependency check) |
+| other `npm_config_*` | pnpm 10 exports some of its resolved config (`registry`, `prefix`, `globalconfig`, `frozen_lockfile`, `_jsr_registry`, `reporter` with `--silent`, ...); pnpm 11 does not. npm exports many more. |
+
+Removed from the inherited environment by pnpm before setting the above: every `npm_package_*`, and `npm_config_*` / `pnpm_config_*` whose name continues with `/`, `@`, `_` or contains `:_`. `TMPDIR` is set to `<pkg>/node_modules/.tmp` only when `unsafe-perm` is off (running as root). `NODE_OPTIONS` comes from the `node-options` setting.
+
+Who reads these, in wighawag's repos (grep of the repos under `~/dev/github/wighawag`, excluding `node_modules`, `dist`, `.git`, build output): `$npm_package_name` in 285 `package.json` script lines (the zellij session name: `zellij-launcher a $npm_package_name`, `zellij kill-session $npm_package_name`, `expand-vars ...`); `npm_config_user_agent` and `npm_execpath` in `incur` (package-manager detection); nothing in ldenv, localup or purgatory. Well-known readers elsewhere: `npm-run-all` / `run-p` re-run scripts through `npm_execpath`; `only-allow` and `which-pm-runs` read `npm_config_user_agent`.
+
+### 2.5 pre and post scripts
+
+Both pnpm 10 and 11 run `pre<script>` and `post<script>` by default (`enable-pre-post-scripts`), unless the main script's text contains the string `pre<script>` (respectively `post<script>`). pnpm 10 prints a banner `> @x/a@0.1.0 dump /path` then `> <line>` before each; pnpm 11 prints `$ <line>` dimmed on stderr.
+
+### 2.6 Exit status and signals
+
+- A script exiting 3 makes pnpm exit 3 (all three).
+- A command killed by a signal: pnpm's status is 128+n (`wait` in bash saw 137 for SIGKILL).
+- SIGTERM or SIGINT sent to pnpm alone: pnpm relays it to the command and exits with the command's status. SIGHUP sent to pnpm alone kills pnpm (129) and leaves the command running, orphaned (pnpm and npm). pnpm 11 also kills its tracked child process trees when it is itself terminated.
+
+### 2.7 Settings that change the above
+
+`script-shell`, `shell-emulator`, `enable-pre-post-scripts`, `node-options`, `unsafe-perm`, `scripts-prepend-node-path`, `verify-deps-before-run`, read from `.npmrc` files and (pnpm 10+, the only place in pnpm 11) `pnpm-workspace.yaml`. None of them is set in any `.npmrc` or `pnpm-workspace.yaml` under `~/dev/github/wighawag` (depth 3), nor in the user-level configs.
+
+## 3. What ghostrun does
+
+Marked [D<n>] where it depends on decision n of section 4.
+
+### 3.1 Command line [D2]
+
+```
+grun [-C <dir> | --dir <dir> | --filter <path>] <script> [args...]
+grun [-C <dir>]            # lists the package's scripts
+grun --help | --version
+```
+
+Options come before the script name; everything after the script name is an argument of the script, `--` included (as pnpm). `ghostrun` is the same binary.
+
+### 3.2 Resolution
+
+1. The package directory: `-C` / `--dir` / `--filter` resolved against the cwd, else the cwd. Its `package.json` must exist; no search upward.
+2. The workspace root: the nearest directory at or above the package directory holding `pnpm-workspace.yaml`.
+3. The script: `scripts[<name>]`; `start` falls back to `node server.js` when `server.js` exists; a missing script is exit status 1 with a message listing the scripts.
+
+### 3.3 The environment (copied from pnpm)
+
+Starting from the inherited environment: remove every `npm_package_*` (and the `npm_config_` / `pnpm_config_` names pnpm removes), then set `PATH` (`<pkg>/node_modules/.bin`, then for a package inside `node_modules` each enclosing level's `.bin`, then `<workspace root>/node_modules/.bin` when a workspace root exists, then the original PATH), the `npm_package_*` set of 2.4 with pnpm's flattening rules, `npm_package_json`, `npm_lifecycle_event`, `npm_lifecycle_script`, `npm_command=run-script`, `INIT_CWD` (the cwd ghostrun was started in), `PNPM_SCRIPT_SRC_DIR`, `pnpm_config_verify_deps_before_run=false`, and `NODE` / `npm_node_execpath` (an inherited `NODE`, else `node` looked up in the new PATH, else unset).
+
+Deliberately NOT copied: pnpm's `node-gyp-bin` PATH entry and `npm_config_node_gyp` (pnpm internals: ghostrun does not install packages); pnpm 10's `npm_config_*` dump of its own config (pnpm 11 dropped it too); `TMPDIR` under unsafe-perm; npm's every-ancestor PATH. `npm_execpath` and `npm_config_user_agent`: [D6].
+
+### 3.4 Execution [D4] [D3] [D5] [D7]
+
+1. The stages: `pre<name>`, `<name>`, `post<name>` (2.5 rule), each with its own `npm_lifecycle_event` / `npm_lifecycle_script`; only the main stage gets the arguments. A script whose text is exactly `npx only-allow pnpm` is skipped.
+2. Elision (D7): when the main line is a plain nested pnpm call, the main stage is replaced by the stages of the inner script, planned the same way (recursively, at most 16 levels), on top of the outer stage's environment, with `INIT_CWD` set to the outer package directory and the arguments `<fixed tokens of the line> <ghostrun's arguments>`.
+3. Every stage but the last runs as a child `sh -c <line>` in its package directory; a failing stage ends ghostrun with its status (or the same signal). While a child runs, SIGINT, SIGTERM, SIGHUP and SIGQUIT are relayed to it (Windows: Ctrl+C is ignored by ghostrun and left to the console).
+4. The last stage is `execve(sh, ["sh", "-c", line], env)` (Unix) with `sh` found in the stage's PATH, after `chdir` to its package directory. ghostrun is gone; the shell execs the last command in the common forms (2.3); what stays is exactly what `sh -c` keeps, never a package manager. Windows: spawned and waited for, its status passed on.
+
+### 3.5 Exit status
+
+ghostrun's own failures: 2 for a usage error, 1 for a missing `package.json` or script (pnpm's status), 127 when the shell cannot be executed. After the exec the status is the command's own, including death by signal (better than pnpm's 128+n, which a parent cannot tell from an exit).
+
+### 3.6 Not done
+
+No dependency check before running (`verify-deps-before-run`), no recursive or multi-package runs (`-r`, `--filter` patterns that select several packages or by name), no `pnpm exec` / bin fallback for a name that is not a script, no banner, no `.hooks/` directory.
+
+### 3.7 Deliberate differences from pnpm
+
+- `--filter <path>` / `-C` to a directory with a `package.json` that the workspace globs do not list runs its script; pnpm's `--filter` would match nothing and exit 0. A directory without `package.json` is status 1 (pnpm `--filter`: nothing run, status 0).
+- `start` falls back to `server.js` in the package directory, not in the caller's cwd.
+- A signal ignored when ghostrun starts (`nohup`, a background job) stays ignored for every stage, as POSIX `exec` keeps it; pnpm's Node (libuv) resets the dispositions of what it spawns.
+- After the exec, death by a signal is the caller's to see; pnpm turns it into status 128+n.
+- Status 127 when the shell cannot be executed (`sh` neither in the stage's PATH nor at `/bin/sh`): not covered by the acceptance suite, which cannot remove `/bin/sh`.
+
+## 4. Open decisions (asked of the human)
+
+Proposed 2026-12-03 by `ghostrun/build`; DECIDED by the human the same day (inbox h_CICgcnDX: "go", all nine as recommended).
+
+- **D1, license**: AGPL-3.0-only. Rejected: MIT like ldenv.
+- **D2, command line**: `grun [-C <dir> | --dir <dir> | --filter <path>] <script> [args...]`, options before the script name, everything after it (even `--`) goes to the script; `grun` alone lists the scripts; no banner. Rejected: K7's positional `grun <dir> <script>` (ambiguous with `grun <script> <arg>`).
+- **D3, pre/post**: as pnpm (on, skipped when the main line contains `pre<name>` / `post<name>`). Every stage but the last runs as a child, the last is exec'd: with a `post<name>`, ghostrun stays as a small parent while the main command runs (relaying signals), then execs the post script. Rejected: ignoring pre/post, refusing them.
+- **D4, execution**: always `sh -c "<script> <quoted args>"`, pnpm's quoting; the shell's own last-command exec does the rest. Rejected: parsing simple lines and exec'ing the tool directly.
+- **D5, Windows**: spawn and wait (`%ComSpec% /d /s /c`, pnpm's JSON quoting, Ctrl+C left to the console, the exit status passed on), smoke-tested in CI. Rejected: Unix only.
+- **D6, `npm_execpath` and `npm_config_user_agent`**: inherited values kept, otherwise unset. Rejected: pointing them at ghostrun; deriving them from `packageManager`.
+- **D7, nested pnpm elision**: a script line that is exactly `pnpm [run] [(--filter|-F) <./path> | (-C|--dir) <path>] [run] <script> [plain args]` (plain shlex-safe tokens only, the selector a path, no other option, the script present in the target package, and without `run` a name that is not a pnpm command) is resolved by ghostrun itself, with the environment the inner pnpm would set (`INIT_CWD` the outer package's directory, the inner PATH in front of the outer one). The panes can then keep the root scripts and only change `pnpm` to `grun`. Anything else runs through `sh` (real pnpm). Rejected: no elision.
+- **D8, settings**: if the package's or the workspace root's `.npmrc` sets `script-shell`, `shell-emulator`, `enable-pre-post-scripts`, `node-options` or `unsafe-perm`, or the root's `pnpm-workspace.yaml` sets their camelCase forms, ghostrun refuses (status 2) naming the setting and the file. Rejected: honouring them; ignoring them.
+- **D9, packaging**: like ldenv: cargo-dist 0.34 (five targets, shell and PowerShell installers), per-platform npm packages `@ghostrun/linux-x64`, `linux-arm64`, `darwin-x64`, `darwin-arm64`, `windows-x64`, and the `ghostrun` package whose `grun` and `ghostrun` commands are a Node launcher that execve's the binary; npm trusted publishing. Name reservations, tags and publishes are the human's, asked each time. Rejected: one npm package carrying every binary.
+
+## 5. Tests
+
+An out-of-process acceptance suite (Node, `node:test`, `acceptance/`): every comparison case runs the same fixture through `pnpm run` (pnpm 11, and pnpm 10 with `PNPM10_CMD`) and through `grun`, and compares argv, cwd, every stage's environment (minus the documented differences of 3.3) and the exit status; the elision cases also assert that no stage saw pnpm's `npm_execpath`, the others that one did. The process cases check that `grun`'s pid becomes the command (directly, through an elided root script, and through the npm launcher), that the shell stays only when the line needs it, that with a post script grun relays SIGINT, SIGTERM, SIGHUP and SIGQUIT and the post stage is exec'd, the signal mask and ignored signals (Linux `/proc/self/status`), and death by signal. CLI cases cover listing, usage errors, D6 and D8. CI (`.github/workflows/test.yml`): the whole suite on Linux (glibc and the released musl binary) and macOS, the npm packaging on Linux, and a smoke test on Windows (D5).

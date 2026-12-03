@@ -1,0 +1,25 @@
+{
+	"name": "ws-root",
+	"version": "1.2.3",
+	"private": true,
+	"description": "not exported",
+	"scripts": {
+		"dump": "node dump.mjs",
+		"self": "pnpm dump",
+		"self:run": "pnpm run dump root-fixed",
+		"a:dump": "pnpm --filter ./packages/a dump",
+		"a:dump:run": "pnpm run --filter ./packages/a dump",
+		"a:dump:run2": "pnpm --filter ./packages/a run dump",
+		"a:dump:C": "pnpm -C packages/a dump fixed1 fixed2",
+		"a:dump:dir": "pnpm --dir=packages/a dump",
+		"a:withpre": "pnpm --filter ./packages/a withpre",
+		"a:sleep": "pnpm --filter ./packages/a sleep",
+		"a:quoted": "pnpm --filter ./packages/a dump 'quoted arg'",
+		"a:silent": "pnpm --filter ./packages/a --silent dump",
+		"a:missing": "pnpm --filter ./packages/a nosuchscript",
+		"a:nested": "pnpm --filter ./packages/a nested",
+		"a:exit3": "pnpm --filter ./packages/a exit3",
+		"b:dump": "pnpm --filter ./packages/b dump",
+		"loop": "pnpm loop"
+	}
+}

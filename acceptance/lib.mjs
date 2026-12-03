@@ -1,0 +1,150 @@
+// Shared helpers of the acceptance suite: a fresh copy of the fixture workspace,
+// running a command (pnpm or grun) against it, and comparing what the script saw.
+
+import {spawn, spawnSync} from 'node:child_process';
+import {chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {dirname, join, resolve} from 'node:path';
+import {fileURLToPath} from 'node:url';
+
+export const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const exe = process.platform === 'win32' ? '.exe' : '';
+
+// the binary under test: $GRUN_CMD, else target/release/grun, else target/debug/grun
+export const grunBin = (() => {
+	if (process.env.GRUN_CMD) return resolve(process.env.GRUN_CMD);
+	for (const p of ['target/release', 'target/debug']) {
+		const f = join(root, p, `grun${exe}`);
+		if (existsSync(f)) return f;
+	}
+	throw new Error('no grun binary: run cargo build first, or set GRUN_CMD');
+})();
+export const pnpmBin = process.env.PNPM_CMD || 'pnpm';
+
+// the environment every run starts from: ours without any package-manager variable
+// (the suite itself may run under pnpm)
+export function baseEnv(extra = {}) {
+	const env = {};
+	for (const [k, v] of Object.entries(process.env)) {
+		if (/^(npm_|pnpm_|INIT_CWD$|PNPM_SCRIPT_SRC_DIR$|NODE$)/i.test(k)) continue;
+		env[k] = v;
+	}
+	return {...env, ...extra};
+}
+
+// a fresh copy of acceptance/fixture in a temporary directory (realpath: macOS /var -> /private/var)
+export function fixture() {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'ghostrun-fx-')));
+	cpSync(join(root, 'acceptance', 'fixture'), dir, {recursive: true});
+	// an `npx` that leaves a dump, so a skipped `npx only-allow pnpm` is told from a run one
+	if (process.platform !== 'win32') {
+		const bin = join(dir, 'packages', 'a', 'node_modules', '.bin');
+		mkdirSync(bin, {recursive: true});
+		writeFileSync(join(bin, 'npx'), '#!/bin/sh\nexec node ../../dump.mjs npx "$@"\n');
+		chmodSync(join(bin, 'npx'), 0o755);
+	}
+	return {
+		dir,
+		dumpFile: join(dir, 'dump.jsonl'),
+		trapFile: join(dir, 'trap.jsonl'),
+		cleanup: () => rmSync(dir, {recursive: true, force: true}),
+	};
+}
+
+// run synchronously; returns {status, signal, stdout, stderr, dumps}
+export function run(cmd, args, {cwd, env, dumpFile}) {
+	if (dumpFile) rmSync(dumpFile, {force: true});
+	const r = spawnSync(cmd, args, {cwd, env, encoding: 'utf8', timeout: 60_000});
+	if (r.error) throw r.error;
+	return {status: r.status, signal: r.signal, stdout: r.stdout, stderr: r.stderr, dumps: dumpFile ? readDumps(dumpFile) : []};
+}
+
+export function readDumps(file) {
+	if (!existsSync(file)) return [];
+	return readFileSync(file, 'utf8')
+		.split('\n')
+		.filter(Boolean)
+		.map((l) => JSON.parse(l));
+}
+
+// pnpm's "run" form of a ghostrun command line: [opts..., script, args...] -> [opts..., 'run', script, args...]
+export function pnpmArgs(grunArgs) {
+	const out = [];
+	let i = 0;
+	while (i < grunArgs.length && grunArgs[i].startsWith('-')) {
+		out.push(grunArgs[i]);
+		if (!grunArgs[i].includes('=')) out.push(grunArgs[i + 1]), i++;
+		i++;
+	}
+	return [...out, 'run', ...grunArgs.slice(i)];
+}
+
+// what a script saw, minus the documented differences (spec 3.3): pnpm's node-gyp-bin
+// PATH entry and npm_config_node_gyp, pnpm's own user agent and execpath (D6: ghostrun
+// keeps the inherited ones, which cli.test.mjs checks), pnpm
+// 10's dump of its config (npm_config_* not inherited), and NODE through symlinks
+export function normalize(dump, inherited = {}) {
+	const env = {...dump.env};
+	delete env.npm_config_node_gyp;
+	delete env.npm_config_user_agent;
+	delete env.npm_execpath;
+	for (const k of Object.keys(env)) {
+		if (/^npm_config_/.test(k) && !(k in inherited)) delete env[k];
+	}
+	const sep = process.platform === 'win32' ? ';' : ':';
+	const pathKey = Object.keys(env).find((k) => k.toUpperCase() === 'PATH');
+	env[pathKey] = env[pathKey]
+		.split(sep)
+		.filter((p) => !/node-gyp-bin/.test(p))
+		.join(sep);
+	for (const k of ['NODE', 'npm_node_execpath']) {
+		if (env[k]) {
+			try {
+				env[k] = realpathSync(env[k]);
+			} catch {}
+		}
+	}
+	return {argv: dump.argv, cwd: dump.cwd, env};
+}
+
+// spawn without waiting (for process-tree and signal cases)
+export function start(cmd, args, {cwd, env}) {
+	const child = spawn(cmd, args, {cwd, env, stdio: ['ignore', 'pipe', 'pipe']});
+	let stdout = '';
+	let stderr = '';
+	child.stdout.on('data', (d) => (stdout += d));
+	child.stderr.on('data', (d) => (stderr += d));
+	const done = new Promise((res) => child.on('exit', (status, signal) => res({status, signal, stdout, stderr})));
+	return {child, done};
+}
+
+export async function waitFor(fn, ms = 15_000) {
+	const end = Date.now() + ms;
+	for (;;) {
+		const v = fn();
+		if (v) return v;
+		if (Date.now() > end) throw new Error('timed out waiting');
+		await new Promise((r) => setTimeout(r, 50));
+	}
+}
+
+// the command name of a live pid (ps works on Linux and macOS)
+export function commOf(pid) {
+	const r = spawnSync('ps', ['-o', 'comm=', '-p', String(pid)], {encoding: 'utf8'});
+	return r.status === 0 ? r.stdout.trim().split('/').pop() : null;
+}
+
+// the full command line of a live pid
+export function argsOf(pid) {
+	const r = spawnSync('ps', ['-o', 'args=', '-p', String(pid)], {encoding: 'utf8'});
+	return r.status === 0 ? r.stdout.trim() : null;
+}
+
+export function alive(pid) {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}

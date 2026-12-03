@@ -1,0 +1,42 @@
+[
+	{
+		"target": "x86_64-unknown-linux-musl",
+		"package": "@ghostrun/linux-x64",
+		"os": "linux",
+		"cpu": "x64",
+		"exe": "",
+		"archive": "ghostrun-x86_64-unknown-linux-musl.tar.xz"
+	},
+	{
+		"target": "aarch64-unknown-linux-musl",
+		"package": "@ghostrun/linux-arm64",
+		"os": "linux",
+		"cpu": "arm64",
+		"exe": "",
+		"archive": "ghostrun-aarch64-unknown-linux-musl.tar.xz"
+	},
+	{
+		"target": "x86_64-apple-darwin",
+		"package": "@ghostrun/darwin-x64",
+		"os": "darwin",
+		"cpu": "x64",
+		"exe": "",
+		"archive": "ghostrun-x86_64-apple-darwin.tar.xz"
+	},
+	{
+		"target": "aarch64-apple-darwin",
+		"package": "@ghostrun/darwin-arm64",
+		"os": "darwin",
+		"cpu": "arm64",
+		"exe": "",
+		"archive": "ghostrun-aarch64-apple-darwin.tar.xz"
+	},
+	{
+		"target": "x86_64-pc-windows-msvc",
+		"package": "@ghostrun/windows-x64",
+		"os": "win32",
+		"cpu": "x64",
+		"exe": ".exe",
+		"archive": "ghostrun-x86_64-pc-windows-msvc.zip"
+	}
+]

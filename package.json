@@ -1,0 +1,38 @@
+{
+	"name": "ghostrun",
+	"version": "0.1.0",
+	"description": "Run a package.json script the way pnpm run does, then become the command: no package manager process left running (grun, ghostrun)",
+	"publishConfig": {
+		"access": "public"
+	},
+	"bin": {
+		"grun": "bin/grun.cjs",
+		"ghostrun": "bin/ghostrun.cjs"
+	},
+	"files": [
+		"bin"
+	],
+	"scripts": {
+		"build": "cargo build --release",
+		"test": "cargo test && cargo build --release && node --test acceptance/*.test.mjs",
+		"test:acceptance": "cargo build --release && node --test acceptance/*.test.mjs",
+		"test:npm": "bash scripts/test-npm-packages.sh"
+	},
+	"keywords": [
+		"pnpm",
+		"npm",
+		"scripts",
+		"run",
+		"exec",
+		"launcher"
+	],
+	"license": "AGPL-3.0-only",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/wighawag/ghostrun.git"
+	},
+	"homepage": "https://github.com/wighawag/ghostrun#readme",
+	"engines": {
+		"node": ">=18"
+	}
+}

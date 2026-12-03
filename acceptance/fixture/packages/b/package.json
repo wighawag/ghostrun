@@ -1,0 +1,8 @@
+{
+	"name": "b",
+	"version": "2.0.0",
+	"bin": "./cli.js",
+	"scripts": {
+		"dump": "node ../../dump.mjs"
+	}
+}
