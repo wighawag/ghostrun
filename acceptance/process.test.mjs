@@ -71,18 +71,20 @@ describe('the process tree and signals', {skip: !unix && 'Unix only'}, () => {
 		});
 	}
 
-	for (const [script, cwd] of [['sleepor', 'packages/a'], ['or', 'packages/n'], ['assign', 'packages/n']]) test(`the shell stays when the line needs it (${script}, ${cwd})`, async () => {
+	// (a `VAR=x cmd` line is not given an exec either, src/shell.rs's unit tests; whether
+	// the shell then execs on its own is the shell's business: macOS bash 3.2 does even
+	// with packages/n's trap)
+	for (const [script, cwd] of [['sleepor', 'packages/a'], ['or', 'packages/n']]) test(`the shell stays when the line needs it (${script}, ${cwd})`, async () => {
 		const {child, done, info} = await started(grunBin, [script], cwd);
 		try {
 			assert.notEqual(info.pid, child.pid, 'grun did not write an exec for this line');
-			// how the shell runs `VAR=x cmd` is its own business (macOS bash 3.2 forks in between)
-			if (script !== 'assign') assert.equal(info.ppid, child.pid, 'the command is a child of the shell grun became');
+			assert.equal(info.ppid, child.pid, 'the command is a child of the shell grun became');
 			assert.match(commOf(child.pid), /^(sh|bash|dash|zsh)$/);
 		} finally {
 			process.kill(info.pid, 'SIGTERM');
 		}
 		const r = await done;
-		assert.equal(r.status, script === 'assign' ? 7 : 0);
+		assert.equal(r.status, 0, '|| true');
 	});
 
 	test('the command\'s death by signal is grun\'s', async () => {
