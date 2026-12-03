@@ -2,7 +2,7 @@
 
 ghostrun runs a `package.json` script the way `pnpm run` does, then replaces itself with the command (`execve`), so no package-manager process stays alive. One binary, two command names: `grun` and `ghostrun` (the second for shells where `grun` is ANTLR's alias).
 
-Status: implemented in 0.1.0 (unreleased). Section 2 is measured; section 3 is the behaviour ghostrun implements; section 4 records the human's decisions.
+Status: implemented in 0.1.0. Section 2 is measured; section 3 is the behaviour ghostrun implements; section 4 records the human's decisions.
 
 ## 1. Why
 

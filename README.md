@@ -27,6 +27,19 @@ pnpm add -D ghostrun        # or npm, yarn: the grun and ghostrun commands
 
 The npm package carries no binary itself: it depends on the one platform package npm installs for your OS and CPU (`@ghostrun/linux-x64`, `linux-arm64`, `darwin-x64`, `darwin-arm64`, `windows-x64`), and its `grun` command is a small Node launcher that replaces itself with the native binary (Node >= 22.15 on Linux and macOS; older Node and Windows run it as a child). Standalone installers (`ghostrun-installer.sh`, `ghostrun-installer.ps1`) are attached to each GitHub release, or build it with `cargo install --path .`.
 
+### Installed globally: in place of `pnpm run`
+
+```sh
+npm i -g ghostrun           # or the standalone installer, or cargo install
+```
+
+A global `grun` replaces `pnpm run` in any project, without the pnpm process that `pnpm run` keeps alive for as long as the script runs:
+
+- `grun start` starts a dev stack with nothing of pnpm left under your terminal. With the zellij layout below, no pnpm process is left in the whole stack, unless a script itself starts one.
+- grun has no commands of its own, so every name is a script: `grun deploy`, `grun install`, `grun test`, `grun publish` run the scripts of those names, where `pnpm deploy` (or `install`, `publish`, ...) would run pnpm's own command and you have to remember `pnpm run deploy`.
+
+The global copy is for what you type. A project's scripts and layouts still use the project's own pinned `ghostrun` (its `node_modules/.bin`, first in the PATH grun gives a script, as pnpm does), so everyone runs the same version.
+
 ## Usage
 
 ```
