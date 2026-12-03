@@ -73,9 +73,14 @@ describe('the process tree and signals', {skip: !unix && 'Unix only'}, () => {
 
 	for (const [script, cwd] of [['sleepor', 'packages/a'], ['or', 'packages/n'], ['assign', 'packages/n']]) test(`the shell stays when the line needs it (${script}, ${cwd})`, async () => {
 		const {child, done, info} = await started(grunBin, [script], cwd);
-		assert.equal(info.ppid, child.pid, 'the command is a child of the shell grun became');
-		assert.match(commOf(child.pid), /^(sh|bash|dash|zsh)$/);
-		process.kill(info.pid, 'SIGTERM');
+		try {
+			assert.notEqual(info.pid, child.pid, 'grun did not write an exec for this line');
+			// how the shell runs `VAR=x cmd` is its own business (macOS bash 3.2 forks in between)
+			if (script !== 'assign') assert.equal(info.ppid, child.pid, 'the command is a child of the shell grun became');
+			assert.match(commOf(child.pid), /^(sh|bash|dash|zsh)$/);
+		} finally {
+			process.kill(info.pid, 'SIGTERM');
+		}
 		const r = await done;
 		assert.equal(r.status, script === 'assign' ? 7 : 0);
 	});
