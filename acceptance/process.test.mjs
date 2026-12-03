@@ -53,6 +53,8 @@ describe('the process tree and signals', {skip: !unix && 'Unix only'}, () => {
 	for (const [title, args, cwd] of [
 		['a plain script', ['sleep'], 'packages/a'],
 		['an elided root script', ['a:sleep'], '.'],
+		['a shell that does not exec by itself', ['sleep'], 'packages/n'],
+		['a && chain, with a shell that does not exec by itself', ['chain'], 'packages/n'],
 	]) {
 		test(`grun becomes the command: ${title}`, async () => {
 			const {child, done, info} = await started(grunBin, args, cwd);
@@ -69,13 +71,13 @@ describe('the process tree and signals', {skip: !unix && 'Unix only'}, () => {
 		});
 	}
 
-	test('the shell stays when the line needs it (cmd || x)', async () => {
-		const {child, done, info} = await started(grunBin, ['sleepor'], 'packages/a');
+	for (const [script, cwd] of [['sleepor', 'packages/a'], ['or', 'packages/n'], ['assign', 'packages/n']]) test(`the shell stays when the line needs it (${script}, ${cwd})`, async () => {
+		const {child, done, info} = await started(grunBin, [script], cwd);
 		assert.equal(info.ppid, child.pid, 'the command is a child of the shell grun became');
 		assert.match(commOf(child.pid), /^(sh|bash|dash|zsh)$/);
 		process.kill(info.pid, 'SIGTERM');
 		const r = await done;
-		assert.equal(r.status, 0, '|| true');
+		assert.equal(r.status, script === 'assign' ? 7 : 0);
 	});
 
 	test('the command\'s death by signal is grun\'s', async () => {
@@ -131,13 +133,6 @@ describe('the process tree and signals', {skip: !unix && 'Unix only'}, () => {
 			assert.equal(alive(info.pid), false);
 		});
 	}
-
-	test('pnpm, for comparison: SIGTERM relayed, status 7', async () => {
-		const {child, done} = await started(pnpmBin, ['run', 'withpost'], 'packages/a');
-		process.kill(child.pid, 'SIGTERM');
-		const r = await done;
-		assert.equal(r.status, 7);
-	});
 
 	test('pre and main run as children, the last stage (post) is exec\'d', async () => {
 		const {rmSync} = await import('node:fs');

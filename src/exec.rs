@@ -15,7 +15,8 @@ fn shell_command(stage: &Stage) -> Command {
             use std::os::unix::process::CommandExt;
             cmd.arg0("sh");
         }
-        cmd.arg("-c").arg(&stage.line);
+        cmd.arg("-c")
+            .arg(crate::shell::exec_last_command(&stage.line));
     }
     #[cfg(windows)]
     {

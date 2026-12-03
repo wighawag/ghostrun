@@ -42,6 +42,12 @@ export function fixture() {
 		mkdirSync(bin, {recursive: true});
 		writeFileSync(join(bin, 'npx'), '#!/bin/sh\nexec node ../../dump.mjs npx "$@"\n');
 		chmodSync(join(bin, 'npx'), 0o755);
+		// packages/n gets an `sh` (found through PATH, as pnpm finds it) that never
+		// replaces itself with the last command, as Debian's and Ubuntu's dash
+		const nbin = join(dir, 'packages', 'n', 'node_modules', '.bin');
+		mkdirSync(nbin, {recursive: true});
+		writeFileSync(join(nbin, 'sh'), '#!/usr/bin/env bash\n[ "$1" = "-c" ] || exec /bin/sh "$@"\nexec bash -c "trap : USR2\n$2"\n');
+		chmodSync(join(nbin, 'sh'), 0o755);
 	}
 	return {
 		dir,
@@ -86,17 +92,23 @@ export function pnpmArgs(grunArgs) {
 export function normalize(dump, inherited = {}) {
 	const env = {...dump.env};
 	delete env.npm_config_node_gyp;
+	// pnpm >= 11.26 or so wraps the line in an INT trap (`sh -c "trap ... INT; <line>"`), so
+	// its shell stays as a parent and SHLVL differs; ghostrun execs and does not copy it
+	delete env.SHLVL;
+	// `_` is the shell's (bash sets it to the program it runs, not when told to `exec` it)
+	delete env._;
+	// set by the npm shim that installs pnpm (pnpm/action-setup), not by pnpm
+	if (!('NODE_PATH' in inherited)) delete env.NODE_PATH;
 	delete env.npm_config_user_agent;
 	delete env.npm_execpath;
 	for (const k of Object.keys(env)) {
 		if (/^npm_config_/.test(k) && !(k in inherited)) delete env[k];
 	}
+	// PATH: without pnpm's node-gyp-bin, and each entry once (pnpm 11.29 drops the
+	// original entries it adds again, earlier versions repeat them)
 	const sep = process.platform === 'win32' ? ';' : ':';
 	const pathKey = Object.keys(env).find((k) => k.toUpperCase() === 'PATH');
-	env[pathKey] = env[pathKey]
-		.split(sep)
-		.filter((p) => !/node-gyp-bin/.test(p))
-		.join(sep);
+	env[pathKey] = [...new Set(env[pathKey].split(sep).filter((p) => !/node-gyp-bin/.test(p)))].join(sep);
 	for (const k of ['NODE', 'npm_node_execpath']) {
 		if (env[k]) {
 			try {

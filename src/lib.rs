@@ -8,6 +8,7 @@ pub mod manifest;
 pub mod plan;
 pub mod quote;
 pub mod settings;
+pub mod shell;
 
 use std::path::PathBuf;
 

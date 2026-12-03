@@ -171,6 +171,10 @@ impl Ctx<'_> {
 /// D7: the main line as a nested pnpm call ghostrun can resolve itself.
 fn nested(ctx: &Ctx, main: &str) -> Option<(PathBuf, String, Vec<String>)> {
     let n = elide::parse(main)?;
+    // where `--filter ./x` points differs between pnpm versions outside the workspace root
+    if n.filter && ctx.root != Some(ctx.pkg_dir) {
+        return None;
+    }
     let dir = match &n.dir {
         Some(d) => normalize(&ctx.pkg_dir.join(d)),
         None => ctx.pkg_dir.to_path_buf(),

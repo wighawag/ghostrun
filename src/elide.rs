@@ -10,6 +10,9 @@ pub struct Nested {
     pub script: String,
     /// tokens after the script name, passed before ghostrun's own arguments
     pub fixed: Vec<String>,
+    /// the directory came from `--filter` / `-F` (relative to the cwd in pnpm 10 and
+    /// up to 11.25, to the workspace root in 11.29), not `-C` / `--dir`
+    pub filter: bool,
 }
 
 /// pnpm 11.25.0's command names and aliases (and pnpm 10's `server`, `stop`, the
@@ -152,6 +155,7 @@ pub fn parse(line: &str) -> Option<Nested> {
         return None;
     }
     let mut dir: Option<String> = None;
+    let mut filter = false;
     let mut explicit_run = false;
     let mut i = 1;
     while i < tokens.len() {
@@ -180,6 +184,7 @@ pub fn parse(line: &str) -> Option<Nested> {
                     return None;
                 }
                 dir = Some(value.to_string());
+                filter = matches!(opt, "--filter" | "-F");
                 i += 1;
             }
             _ if t.starts_with('-') => return None,
@@ -191,6 +196,7 @@ pub fn parse(line: &str) -> Option<Nested> {
                     dir,
                     script: t.to_string(),
                     fixed: tokens[i + 1..].iter().map(|s| s.to_string()).collect(),
+                    filter,
                 });
             }
         }
@@ -211,12 +217,31 @@ pub fn is_path_selector(v: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn n(dir: Option<&str>, script: &str, fixed: &[&str], _explicit_run: bool) -> Option<Nested> {
-        Some(Nested {
-            dir: dir.map(String::from),
-            script: script.into(),
-            fixed: fixed.iter().map(|s| s.to_string()).collect(),
-        })
+    type Shape = Option<(Option<String>, String, Vec<String>, bool)>;
+
+    /// expected: the directory, the script, the fixed tokens, and whether the line says `run`
+    /// (not kept, documents the form)
+    fn n(dir: Option<&str>, script: &str, fixed: &[&str], _explicit_run: bool) -> Shape {
+        let filter = false;
+        Some((
+            dir.map(String::from),
+            script.into(),
+            fixed.iter().map(|s| s.to_string()).collect(),
+            filter,
+        ))
+    }
+
+    /// what parse() gives, the filter flag ignored (checked in `filter_flag`)
+    fn parse(line: &str) -> Shape {
+        super::parse(line).map(|n| (n.dir, n.script, n.fixed, false))
+    }
+
+    #[test]
+    fn filter_flag() {
+        assert!(super::parse("pnpm --filter ./a dev").unwrap().filter);
+        assert!(super::parse("pnpm -F ./a dev").unwrap().filter);
+        assert!(!super::parse("pnpm -C a dev").unwrap().filter);
+        assert!(!super::parse("pnpm --dir=a dev").unwrap().filter);
     }
 
     #[test]

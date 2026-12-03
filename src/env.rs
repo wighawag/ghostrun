@@ -142,22 +142,29 @@ fn split_node_modules(s: &str) -> Vec<&str> {
 }
 
 pub fn prepend_path(env: &mut Env, dirs: &[PathBuf]) {
-    // joined with the separator whatever the paths contain, as pnpm does
+    // joined with the separator whatever the paths contain; the original entries
+    // already added are dropped (pnpm 11.29; earlier versions kept duplicates)
     let sep = if cfg!(windows) { ";" } else { ":" };
     let name = env.path_name();
-    let mut v = OsString::new();
-    for (i, d) in dirs.iter().enumerate() {
-        if i > 0 {
-            v.push(sep);
-        }
-        v.push(d.as_os_str());
-    }
+    let added: Vec<OsString> = dirs.iter().map(|d| d.clone().into_os_string()).collect();
+    let mut parts: Vec<OsString> = added.clone();
     if let Some(orig) = env.path()
         && !orig.is_empty()
     {
-        // the original value is kept verbatim, not re-split
-        v.push(sep);
-        v.push(orig);
+        let orig = orig.to_string_lossy().into_owned();
+        for entry in orig.split(sep) {
+            let entry = OsString::from(entry);
+            if !added.contains(&entry) {
+                parts.push(entry);
+            }
+        }
+    }
+    let mut v = OsString::new();
+    for (i, p) in parts.iter().enumerate() {
+        if i > 0 {
+            v.push(sep);
+        }
+        v.push(p);
     }
     env.set(name, v);
 }

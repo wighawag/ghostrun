@@ -29,7 +29,8 @@ const cases = [
 	['-C from the root', '.', ['-C', 'packages/a', 'dump', 'x']],
 	['--dir= from the root', '.', ['--dir=packages/a', 'dump']],
 	['--filter from the root', '.', ['--filter', './packages/a', 'dump']],
-	['--filter relative to the cwd', 'packages', ['--filter', './a', 'dump']],
+	['-C relative to the cwd', 'packages', ['-C', 'a', 'dump']],
+	['a shell that does not exec', 'packages/n', ['dump', 'x']],
 	['a string bin', 'packages/b', ['dump']],
 	['start without a start script runs server.js', 'packages/b', ['start']],
 	['a workspace project inside another', 'packages/a/sub', ['dump']],
@@ -47,6 +48,7 @@ const cases = [
 	['not elided: quoted token', '.', ['a:quoted'], {}, false],
 	['not elided: another option', '.', ['a:silent'], {}, false],
 	['not elided: the inner script is missing', '.', ['a:missing']],
+	['not elided: --filter outside the workspace root (where pnpm versions differ)', 'packages/a', ['fsub']],
 	[
 		'inherited variables',
 		'packages/a',

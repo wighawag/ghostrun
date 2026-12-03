@@ -1,0 +1,12 @@
+{
+	"name": "noexec",
+	"version": "1.0.0",
+	"description": "run with an sh that never execs the last command itself (like Debian's dash): see lib.mjs",
+	"scripts": {
+		"sleep": "node ../../trap.mjs",
+		"chain": "true && node ../../trap.mjs",
+		"or": "node ../../trap.mjs || true",
+		"assign": "FOO=1 node ../../trap.mjs",
+		"dump": "node ../../dump.mjs"
+	}
+}

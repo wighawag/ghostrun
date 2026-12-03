@@ -29,6 +29,7 @@
 		"killer": "node ../../dump.mjs main",
 		"prekiller": "kill -9 $$",
 		"onlyallow": "npx only-allow pnpm",
-		"nested": "pnpm dump nested-fixed"
+		"nested": "pnpm dump nested-fixed",
+		"fsub": "pnpm --filter ../b dump"
 	}
 }
