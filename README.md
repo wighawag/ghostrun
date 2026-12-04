@@ -25,12 +25,27 @@ A script line that only calls another script through pnpm (`pnpm --filter ./cont
 pnpm add -D ghostrun        # or npm, yarn: the grun and ghostrun commands
 ```
 
-The npm package carries no binary itself: it depends on the one platform package npm installs for your OS and CPU (`@ghostrun/linux-x64`, `linux-arm64`, `darwin-x64`, `darwin-arm64`, `windows-x64`), and its `grun` command is a small Node launcher that replaces itself with the native binary (Node >= 22.15 on Linux and macOS; older Node and Windows run it as a child). Standalone installers (`ghostrun-installer.sh`, `ghostrun-installer.ps1`) are attached to each GitHub release, or build it with `cargo install --path .`.
+The npm package carries no binary itself: it depends on the one platform package npm installs for your OS and CPU (`@ghostrun/linux-x64`, `linux-arm64`, `darwin-x64`, `darwin-arm64`, `windows-x64`), and its `grun` command is a small Node launcher that replaces itself with the native binary (Node >= 22.15 on Linux and macOS; older Node and Windows run it as a child).
 
 ### Installed globally: in place of `pnpm run`
 
+Without npm, the native binaries alone:
+
+```bash
+# Linux, macOS
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/wighawag/ghostrun/releases/latest/download/ghostrun-installer.sh | sh
+```
+
+```powershell
+# Windows
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/wighawag/ghostrun/releases/latest/download/ghostrun-installer.ps1 | iex"
+```
+
+The installers put `grun` and `ghostrun` in `$XDG_BIN_HOME`, or `$XDG_DATA_HOME/../bin`, or `~/.local/bin` (on Windows: `%USERPROFILE%\.local\bin`), and add that folder to your PATH if needed (`GHOSTRUN_NO_MODIFY_PATH=1` to leave it alone). For a specific version, replace `latest/download` with `download/v<version>`. To update, run the installer again. The archives are also on the [GitHub releases](https://github.com/wighawag/ghostrun/releases). Or:
+
 ```sh
-npm i -g ghostrun           # or the standalone installer, or cargo install
+cargo install ghostrun      # builds the binaries from source (crates.io)
+npm i -g ghostrun           # the npm package, its Node launcher replacing itself with the binary
 ```
 
 A global `grun` replaces `pnpm run` in any project, without the pnpm process that `pnpm run` keeps alive for as long as the script runs:
