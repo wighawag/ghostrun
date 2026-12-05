@@ -1,10 +1,44 @@
 //! Running the stages: every stage but the last as a child, the last one exec'd
 //! (Unix) or spawned and waited for (Windows) (spec 3.4).
 
-use crate::plan::Stage;
+use crate::plan::{Run, Stage};
 use std::process::{Command, ExitStatus};
 
-fn shell_command(stage: &Stage) -> Command {
+fn command(stage: &Stage) -> Command {
+    let mut cmd = match &stage.run {
+        Run::Shell(line) => shell_command(stage, line),
+        Run::Bin { path, name, args } => bin_command(path, name, args),
+    };
+    cmd.current_dir(&stage.dir)
+        .env_clear()
+        .envs(stage.env.iter());
+    cmd
+}
+
+/// D10.4: the binary itself, no shell, the arguments as they are (argv[0]: its name, as
+/// a PATH lookup gives it).
+#[cfg(unix)]
+fn bin_command(path: &std::path::Path, name: &str, args: &[String]) -> Command {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = Command::new(path);
+    cmd.arg0(name).args(args);
+    cmd
+}
+
+/// Windows: the `.cmd` shim (or `.exe`) through `%ComSpec% /d /s /c`, its path quoted
+/// and the arguments quoted as for a script, the whole wrapped in quotes that `/s`
+/// removes.
+#[cfg(windows)]
+fn bin_command(path: &std::path::Path, _name: &str, args: &[String]) -> Command {
+    use std::os::windows::process::CommandExt;
+    let line = crate::quote::append_args(&format!("\"{}\"", path.display()), args);
+    let comspec = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd".into());
+    let mut cmd = Command::new(comspec);
+    cmd.raw_arg("/d /s /c").raw_arg(format!("\"{line}\""));
+    cmd
+}
+
+fn shell_command(stage: &Stage, line: &str) -> Command {
     let mut cmd;
     #[cfg(unix)]
     {
@@ -15,8 +49,7 @@ fn shell_command(stage: &Stage) -> Command {
             use std::os::unix::process::CommandExt;
             cmd.arg0("sh");
         }
-        cmd.arg("-c")
-            .arg(crate::shell::exec_last_command(&stage.line));
+        cmd.arg("-c").arg(crate::shell::exec_last_command(line));
     }
     #[cfg(windows)]
     {
@@ -27,11 +60,8 @@ fn shell_command(stage: &Stage) -> Command {
             .map(|s| s.to_os_string())
             .unwrap_or_else(|| "cmd".into());
         cmd = Command::new(comspec);
-        cmd.raw_arg("/d /s /c").raw_arg(&stage.line);
+        cmd.raw_arg("/d /s /c").raw_arg(line);
     }
-    cmd.current_dir(&stage.dir)
-        .env_clear()
-        .envs(stage.env.iter());
     cmd
 }
 
@@ -52,14 +82,11 @@ pub fn run(stages: Vec<Stage>) -> Result<i32, String> {
 
 fn spawn_and_wait(stage: &Stage) -> Result<ExitStatus, String> {
     relay::arm();
-    let mut child = match shell_command(stage).spawn() {
+    let mut child = match command(stage).spawn() {
         Ok(c) => c,
         Err(e) => {
             relay::disarm();
-            return Err(format!(
-                "cannot start the shell for \"{}\": {e}",
-                stage.line
-            ));
+            return Err(format!("cannot start \"{}\": {e}", stage.describe()));
         }
     };
     relay::child(child.id());
@@ -71,11 +98,8 @@ fn spawn_and_wait(stage: &Stage) -> Result<ExitStatus, String> {
 #[cfg(unix)]
 fn exec_last(stage: &Stage) -> Result<i32, String> {
     use std::os::unix::process::CommandExt;
-    let err = shell_command(stage).exec();
-    Err(format!(
-        "cannot execute the shell for \"{}\": {err}",
-        stage.line
-    ))
+    let err = command(stage).exec();
+    Err(format!("cannot execute \"{}\": {err}", stage.describe()))
 }
 
 #[cfg(windows)]

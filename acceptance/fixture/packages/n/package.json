@@ -5,6 +5,7 @@
 	"scripts": {
 		"sleep": "node ../../trap.mjs",
 		"chain": "true && node ../../trap.mjs",
+		"callbin": "pnpm trapbin",
 		"or": "node ../../trap.mjs || true",
 		"dump": "node ../../dump.mjs"
 	}

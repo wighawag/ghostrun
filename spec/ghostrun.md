@@ -2,7 +2,7 @@
 
 ghostrun runs a `package.json` script the way `pnpm run` does, then replaces itself with the command (`execve`), so no package-manager process stays alive. One binary, two command names: `grun` and `ghostrun` (the second for shells where `grun` is ANTLR's alias).
 
-Status: implemented in 0.1.0. Section 2 is measured; section 3 is the behaviour ghostrun implements; section 4 records the human's decisions.
+Status: implemented in 0.1.0; the bin fallback (D10) in 0.2.0. Section 2 is measured; section 3 is the behaviour ghostrun implements; section 4 records the human's decisions.
 
 ## 1. Why
 
@@ -79,7 +79,21 @@ Both pnpm 10 and 11 run `pre<script>` and `post<script>` by default (`enable-pre
 - A command killed by a signal: pnpm's status is 128+n (`wait` in bash saw 137 for SIGKILL).
 - SIGTERM or SIGINT sent to pnpm alone: pnpm relays it to the command and exits with the command's status. SIGHUP sent to pnpm alone kills pnpm (129) and leaves the command running, orphaned (pnpm and npm). pnpm 11 also kills its tracked child process trees when it is itself terminated.
 
-### 2.7 Settings that change the above
+### 2.7 `pnpm <name>`: the implicit exec (measured 2026-12-05)
+
+pnpm 10.28.1, 11.25.0, 11.29.0. Fixture: shell binaries in `packages/a/node_modules/.bin` (`abin`, `both`, `test`, `list`, `install`, `bin`, `zz`) and in the root `node_modules/.bin` (`abin`, `rootbin`).
+
+- `pnpm <name>` without `run`, when the package has no script `<name>` and `<name>` is not a pnpm command, runs `<name>` as `pnpm exec` would. `pnpm run <name>` never does: status 1, `ERR_PNPM_NO_SCRIPT`.
+- A script wins over a binary of the same name (`pnpm both` ran the script). A pnpm command wins over a binary (`pnpm list`, `pnpm bin`, `pnpm install` ran pnpm's own). `pnpm test` without a `test` script runs a `test` binary.
+- The lookup is the whole PATH, not only the `.bin` dirs: `pnpm uname -s` printed `Linux`, and at the root (no `test` script, no `test` binary in a `.bin`) `pnpm test` silently ran coreutils `test` and exited 1.
+- PATH: `./node_modules/.bin` (relative), `<workspace root>/node_modules/.bin`, then the inherited PATH: in `packages/a` `abin` is the package's, at the root the root's.
+- No shell: the command is pnpm's direct child, its arguments passed verbatim (`'a b' '$HOME' "it's" '' '*'` arrived unchanged). No `pre<name>` / `post<name>`.
+- Environment: the inherited one plus that PATH, `PNPM_PACKAGE_NAME` (the package name; `pnpm run` does not set it), `npm_command=run-script` (`exec` for an explicit `pnpm exec`), `npm_config_user_agent`, `pnpm_config_verify_deps_before_run=false` (pnpm 10 also `npm_config_verify_deps_before_run`); pnpm 11.29 adds `INIT_CWD` (its cwd), `NODE`, `npm_node_execpath`, `npm_execpath`. No `npm_package_*`, `npm_package_json`, `npm_lifecycle_*` or `PNPM_SCRIPT_SRC_DIR`.
+- Neither a script nor a command: status 254 (pnpm 10), 1 (pnpm 11), `ERR_PNPM_RECURSIVE_EXEC_FIRST_FAIL Command "x" not found`.
+- Selectors: `pnpm --dir=packages/a abin` works; `pnpm -C packages/a abin` and `pnpm --dir packages/a abin` fail in all three (`Command "packages/a" not found`: the directory is taken for the command); `pnpm --filter ./packages/a abin` fails in 10.28.1 and 11.25.0 (`ERR_PNPM_RECURSIVE_RUN_NO_SCRIPT`) and runs the binary in 11.29.0.
+- In a script (`"callbin": "pnpm abin inner q"`), the binary gets the outer script's environment unchanged (its `npm_package_*`, `npm_lifecycle_event=callbin`, `npm_lifecycle_script`, `INIT_CWD`) with `./node_modules/.bin` and the root `.bin` put in front of its PATH and `PNPM_PACKAGE_NAME` set (pnpm 11.29 also sets `INIT_CWD` to its cwd); the line's pnpm stays alive as its parent. A line such as `expand-vars pnpm hardhat ...` or `FOO=1 pnpm hardhat` starts pnpm from another program or with an assignment, which ghostrun cannot see into: only removing `pnpm` from the line removes that process (the script PATH already has the `.bin` dirs, so `expand-vars hardhat ...` works the same under pnpm).
+
+### 2.8 Settings that change the above
 
 `script-shell`, `shell-emulator`, `enable-pre-post-scripts`, `node-options`, `unsafe-perm`, `scripts-prepend-node-path`, `verify-deps-before-run`, read from `.npmrc` files and (pnpm 10+, the only place in pnpm 11) `pnpm-workspace.yaml`. None of them is set in any `.npmrc` or `pnpm-workspace.yaml` under `~/dev/github/wighawag` (depth 3), nor in the user-level configs.
 
@@ -90,32 +104,38 @@ Marked [D<n>] where it depends on decision n of section 4.
 ### 3.1 Command line [D2]
 
 ```
-grun [-C <dir> | --dir <dir> | --filter <path>] <script> [args...]
+grun [-C <dir> | --dir <dir> | --filter <path>] <script | binary> [args...]
 grun [-C <dir>]            # lists the package's scripts
 grun --help | --version
 ```
 
 Options come before the script name; everything after the script name is an argument of the script, `--` included (as pnpm). `ghostrun` is the same binary.
 
-### 3.2 Resolution
+### 3.2 Resolution [D10]
 
 1. The package directory: `-C` / `--dir` / `--filter` resolved against the cwd, else the cwd. Its `package.json` must exist; no search upward.
 2. The workspace root: the nearest directory at or above the package directory holding `pnpm-workspace.yaml`.
-3. The script: `scripts[<name>]`; `start` falls back to `node server.js` when `server.js` exists; a missing script is exit status 1 with a message listing the scripts.
+3. The script: `scripts[<name>]`; `start` falls back to `node server.js` when `server.js` exists.
+4. Else the binary `<name>` (D10): the first executable file `<name>` (Windows: `<name>.cmd`, then `<name>.exe`) in the bin dirs of the script PATH, in their order (`<pkg>/node_modules/.bin`, each enclosing `node_modules` level's `.bin`, `<workspace root>/node_modules/.bin`); `<name>` must be a plain name (no `/` or `\`). grun has no commands, so a pnpm command name (`list`, `install`) is a binary like any other.
+5. Neither: exit status 1 with a message listing the scripts.
 
 ### 3.3 The environment (copied from pnpm)
 
 Starting from the inherited environment: remove every `npm_package_*` (and the `npm_config_` / `pnpm_config_` names pnpm removes), then set `PATH` (`<pkg>/node_modules/.bin`, then for a package inside `node_modules` each enclosing level's `.bin`, then `<workspace root>/node_modules/.bin` when a workspace root exists, then the original PATH), the `npm_package_*` set of 2.4 with pnpm's flattening rules, `npm_package_json`, `npm_lifecycle_event`, `npm_lifecycle_script`, `npm_command=run-script`, `INIT_CWD` (the cwd ghostrun was started in), `PNPM_SCRIPT_SRC_DIR`, `pnpm_config_verify_deps_before_run=false`, and `NODE` / `npm_node_execpath` (an inherited `NODE`, else `node` looked up in the new PATH, else unset).
 
+A binary (D10.3) gets the same environment without `npm_lifecycle_event` / `npm_lifecycle_script` (no script runs; inherited ones are kept, as pnpm keeps them), plus `PNPM_PACKAGE_NAME` (the package name, as pnpm's exec sets it): a superset of what `pnpm <name>` gives it.
+
 Deliberately NOT copied: pnpm's `node-gyp-bin` PATH entry and `npm_config_node_gyp` (pnpm internals: ghostrun does not install packages); pnpm 10's `npm_config_*` dump of its own config (pnpm 11 dropped it too); `TMPDIR` under unsafe-perm; npm's every-ancestor PATH. `npm_execpath` and `npm_config_user_agent`: [D6].
 
-### 3.4 Execution [D4] [D3] [D5] [D7]
+### 3.4 Execution [D4] [D3] [D5] [D7] [D10]
 
 1. The stages: `pre<name>`, `<name>`, `post<name>` (2.5 rule), each with its own `npm_lifecycle_event` / `npm_lifecycle_script`; only the main stage gets the arguments. A script whose text is exactly `npx only-allow pnpm` is skipped.
 2. Elision (D7): when the main line is a plain nested pnpm call, the main stage is replaced by the stages of the inner script, planned the same way (recursively, at most 16 levels), on top of the outer stage's environment, with `INIT_CWD` set to the outer package directory and the arguments `<fixed tokens of the line> <ghostrun's arguments>`.
 3. Every stage but the last runs as a child `sh -c <line>` in its package directory; a failing stage ends ghostrun with its status (or the same signal). While a child runs, SIGINT, SIGTERM, SIGHUP and SIGQUIT are relayed to it (Windows: Ctrl+C is ignored by ghostrun and left to the console).
 4. On Unix every stage's line is first given an explicit `exec` before its last command when that is safe (`src/shell.rs`): a simple command (`cmd args` becomes `exec cmd args`) or a chain of simple commands joined by `&&` (`a && b` becomes `a && exec b`), whose last command names a program (not a builtin, a reserved word or a `VAR=x` assignment), with no other operator, redirection, subshell, command substitution or comment outside quotes. It means the same to every POSIX shell and makes the shells that do not exec on their own (Debian's dash) do it. Anything else is left to the shell as written.
-5. The last stage is `execve(sh, ["sh", "-c", line], env)` (Unix) with `sh` found in the stage's PATH, after `chdir` to its package directory. ghostrun is gone; the shell execs the last command in the common forms (2.3); what stays is exactly what `sh -c` keeps, never a package manager. Windows: spawned and waited for, its status passed on.
+5. A binary (D10) is one stage, without pre or post stages: `chdir` to the package directory, then `execve(<its absolute path>, [<name>, args...], env)`, no shell, the arguments verbatim. Windows: `%ComSpec% /d /s /c` with the quoted path of the `.cmd` (or `.exe`) and the arguments quoted as for a script, the whole wrapped in the quotes `/s` removes, waited for.
+6. Elision of a binary (D10.9): a main line that is exactly `pnpm <name> [plain args]` (no `run`, no selector, no option, shlex-safe tokens, `<name>` not a pnpm command and not a script of the package) with a binary `<name>` in the package's bin dirs runs that binary as in step 5, with the fixed tokens then ghostrun's arguments, in the package directory, with the outer stage's environment (its `npm_lifecycle_*` and `npm_package_*` included) plus `PNPM_PACKAGE_NAME`. With a post stage after it, it runs as a child (signals relayed) like any stage. A binary not in the bin dirs is left to `sh` and pnpm.
+7. The last stage is `execve(sh, ["sh", "-c", line], env)` (Unix) with `sh` found in the stage's PATH, after `chdir` to its package directory. ghostrun is gone; the shell execs the last command in the common forms (2.3); what stays is exactly what `sh -c` keeps, never a package manager. Windows: spawned and waited for, its status passed on.
 
 ### 3.5 Exit status
 
@@ -123,7 +143,7 @@ ghostrun's own failures: 2 for a usage error, 1 for a missing `package.json` or 
 
 ### 3.6 Not done
 
-No dependency check before running (`verify-deps-before-run`), no recursive or multi-package runs (`-r`, `--filter` patterns that select several packages or by name), no `pnpm exec` / bin fallback for a name that is not a script, no banner, no `.hooks/` directory.
+No dependency check before running (`verify-deps-before-run`), no recursive or multi-package runs (`-r`, `--filter` patterns that select several packages or by name), no `pnpm exec` of a program outside the `node_modules/.bin` dirs, no banner, no `.hooks/` directory.
 
 ### 3.7 Deliberate differences from pnpm
 
@@ -133,6 +153,7 @@ No dependency check before running (`verify-deps-before-run`), no recursive or m
 - `start` falls back to `server.js` in the package directory, not in the caller's cwd.
 - A signal ignored when ghostrun starts (`nohup`, a background job) stays ignored for every stage, as POSIX `exec` keeps it; pnpm's Node (libuv) resets the dispositions of what it spawns.
 - After the exec, death by a signal is the caller's to see; pnpm turns it into status 128+n.
+- The bin fallback (D10) looks only in the `node_modules/.bin` dirs, not the whole PATH as `pnpm <name>` does: `grun test` without a `test` script or binary is status 1, not coreutils `test`. grun has no commands, so `grun list` runs a `list` binary where `pnpm list` is pnpm's. `-C`, `--dir` and `--filter ./x` select the package of a binary as of a script (pnpm handles only `--dir=x`, and `--filter` only from 11.29). The bin dirs in PATH are absolute (pnpm's exec: `./node_modules/.bin`). The environment adds the script variables (2.7, 3.3). Neither a script nor a binary: status 1 (pnpm 10: 254). An elided `pnpm <bin>` (D10.9) leaves `INIT_CWD` as the outer stage's (pnpm 10.28.1, 11.25.0; 11.29.0's exec sets its cwd, which is the same directory in the selector-less form, unless grun itself ran with `-C`).
 - Status 127 when the shell cannot be executed (`sh` neither in the stage's PATH nor at `/bin/sh`): not covered by the acceptance suite, which cannot remove `/bin/sh`.
 
 ## 4. Open decisions (asked of the human)
@@ -149,6 +170,18 @@ Proposed 2026-12-03 by `ghostrun/build`; DECIDED by the human the same day (inbo
 - **D8, settings**: if the package's or the workspace root's `.npmrc` sets `script-shell`, `shell-emulator`, `enable-pre-post-scripts`, `node-options` or `unsafe-perm`, or the root's `pnpm-workspace.yaml` sets their camelCase forms, ghostrun refuses (status 2) naming the setting and the file. Rejected: honouring them; ignoring them.
 - **D9, packaging**: like ldenv: cargo-dist 0.34 (five targets, shell and PowerShell installers), per-platform npm packages `@ghostrun/linux-x64`, `linux-arm64`, `darwin-x64`, `darwin-arm64`, `windows-x64`, and the `ghostrun` package whose `grun` and `ghostrun` commands are a Node launcher that execve's the binary; npm trusted publishing. Name reservations, tags and publishes are the human's, asked each time. Rejected: one npm package carrying every binary.
 
+- **D10, bin fallback** (0.2.0): proposed 2026-12-05 by `ghostrun/bin-fallback` on the human's request (inbox h_bTWw202i, relayed by `relay/local-dev/ld19`: "add bin fallback"), DECIDED by the human the same day (inbox h_ftlkaAp3: "Implicit fallback, all ten as recommended"; asked whether it is worth it for a "pnpm run", given the alternative of an explicit `grun -x <bin>`).
+  1. Lookup only in the `node_modules/.bin` dirs grun puts in the script PATH. Rejected: the whole PATH as pnpm (`grun test` would run coreutils `test`, a typo a system command).
+  2. Precedence: script, then `start` / `server.js`, then binary; no commands, so `grun list` runs a `list` binary. Rejected: refusing binaries named like pnpm commands.
+  3. Environment: the script one without `npm_lifecycle_*`, plus `PNPM_PACKAGE_NAME`. Rejected: lifecycle variables set to the binary's name (a binary is not a script); pnpm's minimal exec environment.
+  4. Execution: `execve` of the binary's absolute path, no shell (Windows: the `.cmd` through `%ComSpec%`, waited for). Rejected: `sh -c "exec <bin> <quoted args>"`.
+  5. No pre/post for a binary, as pnpm. Rejected: running `pre<name>` / `post<name>` around it.
+  6. Absolute bin dirs in PATH, as for scripts. Rejected: pnpm's relative `./node_modules/.bin`.
+  7. Neither script nor binary: status 1 (pnpm 11). Rejected: pnpm 10's 254.
+  8. `-C`, `--dir`, `--filter ./x` select the package of a binary too. Rejected: refusing a selector with a binary.
+  9. Elision of a nested `pnpm <name> [plain args]` (no selector, no `run`) when the binary is in the bin dirs, with the outer environment plus `PNPM_PACKAGE_NAME`. Rejected: no elision; eliding the selector forms (pnpm fails on them or differs by version).
+  10. `grun` alone still lists the scripts only. Rejected: listing the binaries too.
+
 ## 5. Tests
 
-An out-of-process acceptance suite (Node, `node:test`, `acceptance/`): every comparison case runs the same fixture through `pnpm run` (pnpm 11 via `PNPM_CMD` or PATH, measured green with 11.25.0 and 11.29.0, and pnpm 10 with `PNPM10_CMD`) and through `grun`, and compares argv, cwd, every stage's environment (minus the documented differences of 3.3) and the exit status; the elision cases also assert that no stage saw pnpm's `npm_execpath`, the others that one did. The process cases check that `grun`'s pid becomes the command (directly, through an elided root script, through the npm launcher, and with an `sh` that never execs on its own, as Debian's dash, for a plain line and an `&&` chain), that the shell stays only when the line needs it, that with a post script grun relays SIGINT, SIGTERM, SIGHUP and SIGQUIT and the post stage is exec'd, the signal mask and ignored signals (Linux `/proc/self/status`), and death by signal. CLI cases cover listing, usage errors, D6 and D8. CI (`.github/workflows/test.yml`): the whole suite on Linux (glibc and the released musl binary) and macOS, the npm packaging on Linux, and a smoke test on Windows (D5).
+An out-of-process acceptance suite (Node, `node:test`, `acceptance/`): every comparison case runs the same fixture through `pnpm run` (pnpm 11 via `PNPM_CMD` or PATH, measured green with 11.25.0 and 11.29.0, and pnpm 10 with `PNPM10_CMD`) and through `grun`, and compares argv, cwd, every stage's environment (minus the documented differences of 3.3) and the exit status; the elision cases also assert that no stage saw pnpm's `npm_execpath`, the others that one did. The process cases check that `grun`'s pid becomes the command (directly, through an elided root script, through the npm launcher, and with an `sh` that never execs on its own, as Debian's dash, for a plain line and an `&&` chain), that the shell stays only when the line needs it, that with a post script grun relays SIGINT, SIGTERM, SIGHUP and SIGQUIT and the post stage is exec'd, the signal mask and ignored signals (Linux `/proc/self/status`), and death by signal. The bin fallback (D10) is compared with `pnpm <name>` (grun's environment a superset of pnpm's exec one: every variable pnpm sets has the same value, the others are the script variables, no `npm_lifecycle_*`), a script winning over a binary, the missing status, and the elided `pnpm <bin>` lines against pnpm running them; the process cases check that grun becomes the binary (directly, elided, with the dash-like `sh`) and stays its relaying parent when a post stage follows. CLI cases cover listing, usage errors, D6, D8, and for D10 the `node_modules/.bin`-only lookup, command names, path names, non-executable files, selectors and the environment. CI (`.github/workflows/test.yml`): the whole suite on Linux (glibc and the released musl binary) and macOS, the npm packaging on Linux, and a smoke test on Windows (D5).

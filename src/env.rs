@@ -196,6 +196,28 @@ pub fn which(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
     None
 }
 
+/// D10.1: the binary `name` in the bin dirs, first match in their order: an executable
+/// file (Windows: `<name>.cmd`, then `<name>.exe`). Only a plain name: never a path.
+pub fn find_bin(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+        return None;
+    }
+    let exts: &[&str] = if cfg!(windows) {
+        &[".cmd", ".exe"]
+    } else {
+        &[""]
+    };
+    for dir in dirs {
+        for ext in exts {
+            let f = dir.join(format!("{name}{ext}"));
+            if is_executable(&f) {
+                return Some(f);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(unix)]
 fn is_executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -237,6 +259,34 @@ mod tests {
                 PathBuf::from("/w/node_modules/.bin"),
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_bin_in_order_executables_only_plain_names() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!("ghostrun-find-bin-{}", std::process::id()));
+        let (a, b) = (tmp.join("a"), tmp.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let mk = |p: PathBuf, mode: u32| {
+            std::fs::write(&p, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mk(a.join("x"), 0o755);
+        mk(b.join("x"), 0o755);
+        mk(a.join("y"), 0o644);
+        mk(b.join("y"), 0o755);
+        std::fs::create_dir_all(a.join("d")).unwrap();
+        let dirs = vec![a.clone(), b.clone()];
+        assert_eq!(find_bin("x", &dirs), Some(a.join("x")));
+        assert_eq!(find_bin("y", &dirs), Some(b.join("y")));
+        assert_eq!(find_bin("d", &dirs), None);
+        assert_eq!(find_bin("none", &dirs), None);
+        for bad in ["", ".", "..", "a/x", "./x", "/bin/sh"] {
+            assert_eq!(find_bin(bad, &[tmp.clone(), a.clone()]), None, "{bad}");
+        }
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[cfg(unix)]

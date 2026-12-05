@@ -13,14 +13,16 @@ pub mod shell;
 use std::path::PathBuf;
 
 const USAGE: &str = "\
-Usage: grun [-C <dir> | --dir <dir> | --filter <path>] <script> [args...]
+Usage: grun [-C <dir> | --dir <dir> | --filter <path>] <script | binary> [args...]
        grun [-C <dir>]        list the package's scripts
        grun --help | --version
 
 Runs a package.json script the way `pnpm run` does (PATH, npm_* variables,
 pre/post scripts, `sh -c`), then replaces itself with the command: no package
 manager process stays alive. Everything after the script name, `--` included,
-is passed to the script. `ghostrun` is the same command.
+is passed to the script. With no script of that name, runs the binary of that
+name in node_modules/.bin (the package's, then the workspace root's), as
+`pnpm <name>` does. `ghostrun` is the same command.
 
   -C, --dir <dir>     the package in <dir> instead of the current directory
   --filter <path>     the same, pnpm's spelling (a path: ./x, ../x)

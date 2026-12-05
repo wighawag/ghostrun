@@ -48,6 +48,27 @@ export function fixture() {
 		mkdirSync(nbin, {recursive: true});
 		writeFileSync(join(nbin, 'sh'), '#!/usr/bin/env bash\n[ "$1" = "-c" ] || exec /bin/sh "$@"\nexec bash -c "trap : USR2\n$2"\n');
 		chmodSync(join(nbin, 'sh'), 0o755);
+		// binaries for the bin fallback (D10): each dumps with its tag as the first argument
+		const rbin = join(dir, 'node_modules', '.bin');
+		mkdirSync(rbin, {recursive: true});
+		const dumpBin = (d, name, tag) => {
+			writeFileSync(join(d, name), `#!/bin/sh\nexec node '${join(dir, 'dump.mjs')}' ${tag} "$@"\n`);
+			chmodSync(join(d, name), 0o755);
+		};
+		dumpBin(bin, 'abin', 'abin');
+		dumpBin(bin, 'both', 'both-bin');
+		dumpBin(bin, 'zz', 'zz');
+		dumpBin(bin, 'list', 'list-bin');
+		dumpBin(rbin, 'abin', 'root-abin');
+		dumpBin(rbin, 'rootbin', 'rootbin');
+		// not executable: not a binary
+		writeFileSync(join(bin, 'noexec'), `#!/bin/sh\nexec node '${join(dir, 'dump.mjs')}' noexec\n`);
+		chmodSync(join(bin, 'noexec'), 0o644);
+		// a long-running binary, relative to the package directory it runs in
+		for (const d of [bin, nbin]) {
+			writeFileSync(join(d, 'trapbin'), '#!/bin/sh\nexec node ../../trap.mjs "$@"\n');
+			chmodSync(join(d, 'trapbin'), 0o755);
+		}
 	}
 	return {
 		dir,
@@ -108,7 +129,8 @@ export function normalize(dump, inherited = {}) {
 	// original entries it adds again, earlier versions repeat them)
 	const sep = process.platform === 'win32' ? ';' : ':';
 	const pathKey = Object.keys(env).find((k) => k.toUpperCase() === 'PATH');
-	env[pathKey] = [...new Set(env[pathKey].split(sep).filter((p) => !/node-gyp-bin/.test(p)))].join(sep);
+	// relative entries resolved against the cwd (pnpm's exec puts `./node_modules/.bin` first)
+	env[pathKey] = [...new Set(env[pathKey].split(sep).filter((p) => !/node-gyp-bin/.test(p)).map((p) => (p.startsWith('.') ? resolve(dump.cwd, p) : p)))].join(sep);
 	for (const k of ['NODE', 'npm_node_execpath']) {
 		if (env[k]) {
 			try {

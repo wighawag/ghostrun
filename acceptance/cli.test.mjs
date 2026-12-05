@@ -63,6 +63,80 @@ describe('ghostrun on its own', () => {
 		});
 	}
 
+	describe('D10: the bin fallback', {skip: process.platform === 'win32' && 'the fixture binaries are Unix scripts'}, () => {
+		test('grun has no commands: a pnpm command name runs the binary of that name', () => {
+			const r = run(grunBin, ['list', 'x'], at('packages/a'));
+			assert.equal(r.status, 0, r.stderr);
+			assert.deepEqual(r.dumps[0].argv, ['list-bin', 'x']);
+		});
+
+		test('only node_modules/.bin: no script and no binary `test` is not coreutils test (D10.1)', () => {
+			const r = run(grunBin, ['test', '-n', 'x'], at('packages/b'));
+			assert.equal(r.status, 1);
+			assert.match(r.stderr, /no script or binary "test"/);
+		});
+
+		for (const name of ['./node_modules/.bin/abin', 'node_modules/.bin/abin', '/bin/true']) {
+			test(`a path is not a binary name: ${name}`, () => {
+				const r = run(grunBin, [name], at('packages/a'));
+				assert.equal(r.status, 1);
+				assert.equal(r.dumps.length, 0);
+			});
+		}
+
+		test('a file of .bin that is not executable is not a binary', () => {
+			const r = run(grunBin, ['noexec'], at('packages/a'));
+			assert.equal(r.status, 1);
+			assert.equal(r.dumps.length, 0);
+		});
+
+		test('-C and --filter select the package of a binary (D10.8)', () => {
+			for (const args of [['-C', 'packages/a', 'abin'], ['--filter', './packages/a', 'abin']]) {
+				const r = run(grunBin, args, at('.'));
+				assert.equal(r.status, 0, r.stderr);
+				assert.deepEqual(r.dumps[0].argv, ['abin']);
+				assert.equal(r.dumps[0].cwd, join(fx.dir, 'packages/a'));
+				assert.equal(r.dumps[0].env.INIT_CWD, fx.dir);
+			}
+		});
+
+		test('the environment: the script one, without npm_lifecycle_*, with PNPM_PACKAGE_NAME (D10.3)', () => {
+			const r = run(grunBin, ['abin'], at('packages/a'));
+			const e = r.dumps[0].env;
+			assert.equal(e.npm_package_name, '@x/a');
+			assert.equal(e.npm_package_config_port, '8000');
+			assert.equal(e.npm_package_json, join(fx.dir, 'packages/a/package.json'));
+			assert.equal(e.PNPM_PACKAGE_NAME, '@x/a');
+			assert.equal(e.PNPM_SCRIPT_SRC_DIR, join(fx.dir, 'packages/a'));
+			assert.equal(e.npm_command, 'run-script');
+			assert.equal(e.pnpm_config_verify_deps_before_run, 'false');
+			assert.equal(e.npm_lifecycle_event, undefined);
+			assert.equal(e.npm_lifecycle_script, undefined);
+			assert.equal(e.PATH.split(':')[0], join(fx.dir, 'packages/a/node_modules/.bin'), 'absolute (D10.6)');
+			const inherited = run(grunBin, ['abin'], {...at('packages/a'), env: {...env, npm_lifecycle_event: 'outer', npm_package_name: 'stale'}});
+			assert.equal(inherited.dumps[0].env.npm_lifecycle_event, 'outer', 'kept, as pnpm keeps it');
+			assert.equal(inherited.dumps[0].env.npm_package_name, '@x/a');
+		});
+
+		test('the D8 refusal applies to a binary too', async () => {
+			const {rmSync} = await import('node:fs');
+			const p = join(fx.dir, '.npmrc');
+			writeFileSync(p, 'script-shell=/bin/bash\n');
+			try {
+				const r = run(grunBin, ['abin'], at('packages/a'));
+				assert.equal(r.status, 2);
+				assert.equal(r.dumps.length, 0);
+			} finally {
+				rmSync(p);
+			}
+		});
+
+		test('the listing shows scripts only (D10.10)', () => {
+			const r = run(grunBin, [], at('packages/a'));
+			assert.doesNotMatch(r.stdout, /^ {2}abin$/m);
+		});
+	});
+
 	test('an unbounded nesting is refused', () => {
 		const r = run(grunBin, ['loop'], at('.'));
 		assert.equal(r.status, 1);

@@ -1,18 +1,40 @@
 //! From a package and a script name to the stages to run (spec 3.2 to 3.4).
 
 use crate::elide;
-use crate::env::{Env, bin_dirs, prepend_path, strip_inherited, which};
+use crate::env::{Env, bin_dirs, find_bin, prepend_path, strip_inherited, which};
 use crate::manifest::Manifest;
 use crate::quote::append_args;
 use crate::settings;
 use std::path::{Path, PathBuf};
 
-/// One `sh -c <line>` to run in `dir` with `env`.
+/// What a stage runs, in `dir` with `env`.
 #[derive(Debug)]
 pub struct Stage {
     pub dir: PathBuf,
     pub env: Env,
-    pub line: String,
+    pub run: Run,
+}
+
+#[derive(Debug)]
+pub enum Run {
+    /// `sh -c <line>` (Windows: `%ComSpec% /d /s /c <line>`)
+    Shell(String),
+    /// a binary of `node_modules/.bin` (D10), executed directly with these arguments
+    Bin {
+        path: PathBuf,
+        name: String,
+        args: Vec<String>,
+    },
+}
+
+impl Stage {
+    /// For messages: the line, or the binary and its arguments.
+    pub fn describe(&self) -> String {
+        match &self.run {
+            Run::Shell(line) => line.clone(),
+            Run::Bin { path, args, .. } => append_args(&path.to_string_lossy(), args),
+        }
+    }
 }
 
 pub enum PlanError {
@@ -59,15 +81,34 @@ fn plan_at(
     let root = workspace_root(pkg_dir);
     settings::check(pkg_dir, root.as_deref()).map_err(PlanError::Refused)?;
 
+    let ctx = Ctx {
+        pkg_dir,
+        root: root.as_deref(),
+        manifest: &manifest,
+        init_cwd,
+        inherited,
+    };
     let main = match manifest.script(name) {
         Some(s) => s.to_string(),
         None if name == "start" && pkg_dir.join("server.js").is_file() => {
             "node server.js".to_string()
         }
         None => {
+            // D10: the binary of that name, without pre/post stages or lifecycle variables
+            if let Some(path) = find_bin(name, &bin_dirs(pkg_dir, ctx.root)) {
+                return Ok(vec![Stage {
+                    dir: pkg_dir.to_path_buf(),
+                    env: ctx.with_exec_name(ctx.base_env()),
+                    run: Run::Bin {
+                        path,
+                        name: name.to_string(),
+                        args: args.to_vec(),
+                    },
+                }]);
+            }
             let names: Vec<&str> = manifest.scripts().iter().map(|(k, _)| *k).collect();
             return Err(PlanError::NotFound(format!(
-                "no script \"{name}\" in {}{}",
+                "no script or binary \"{name}\" in {}{}",
                 manifest.path.display(),
                 if names.is_empty() {
                     String::new()
@@ -76,14 +117,6 @@ fn plan_at(
                 }
             )));
         }
-    };
-
-    let ctx = Ctx {
-        pkg_dir,
-        root: root.as_deref(),
-        manifest: &manifest,
-        init_cwd,
-        inherited,
     };
     let mut stages = Vec::new();
     let pre = format!("pre{name}");
@@ -95,7 +128,22 @@ fn plan_at(
     }
 
     match nested(&ctx, &main) {
-        Some((dir, script, nested_args)) => {
+        Some(Nested::Bin(path, bin, fixed)) => {
+            // D10.9: the binary in the outer stage's environment, as pnpm's exec leaves it
+            let env = ctx.with_exec_name(ctx.env(name, &append_args(&main, args)));
+            let mut all_args = fixed;
+            all_args.extend_from_slice(args);
+            stages.push(Stage {
+                dir: pkg_dir.to_path_buf(),
+                env,
+                run: Run::Bin {
+                    path,
+                    name: bin,
+                    args: all_args,
+                },
+            });
+        }
+        Some(Nested::Script(dir, script, nested_args)) => {
             // the inner pnpm's own stages, on top of the environment the outer stage would have
             let outer = ctx.env(name, &append_args(&main, args));
             let mut all_args = nested_args;
@@ -137,17 +185,32 @@ impl Ctx<'_> {
         Some(Stage {
             dir: self.pkg_dir.to_path_buf(),
             env: self.env(event, line),
-            line: line.to_string(),
+            run: Run::Shell(line.to_string()),
         })
     }
 
     fn env(&self, event: &str, line: &str) -> Env {
+        let mut env = self.base_env();
+        env.set("npm_lifecycle_event", event);
+        env.set("npm_lifecycle_script", line);
+        env
+    }
+
+    /// pnpm's exec sets `PNPM_PACKAGE_NAME` (its `pnpm run` does not).
+    fn with_exec_name(&self, mut env: Env) -> Env {
+        if let Some(n) = self.manifest.json.get("name").and_then(|v| v.as_str()) {
+            env.set("PNPM_PACKAGE_NAME", n);
+        }
+        env
+    }
+
+    /// The script environment without `npm_lifecycle_*` (D10.3: a binary gets this).
+    fn base_env(&self) -> Env {
         let mut env = self.inherited.clone();
         strip_inherited(&mut env);
         for (k, v) in self.manifest.package_env() {
             env.set(k, v);
         }
-        env.set("npm_lifecycle_event", event);
         env.set("npm_package_json", self.manifest.path.as_os_str());
         env.set("INIT_CWD", self.init_cwd.as_os_str());
         env.set("PNPM_SCRIPT_SRC_DIR", self.pkg_dir.as_os_str());
@@ -163,14 +226,26 @@ impl Ctx<'_> {
             env.set("NODE", node.clone());
             env.set("npm_node_execpath", node);
         }
-        env.set("npm_lifecycle_script", line);
         env
     }
 }
 
-/// D7: the main line as a nested pnpm call ghostrun can resolve itself.
-fn nested(ctx: &Ctx, main: &str) -> Option<(PathBuf, String, Vec<String>)> {
+enum Nested {
+    /// D7: (directory, script, fixed arguments)
+    Script(PathBuf, String, Vec<String>),
+    /// D10.9: (binary, name, fixed arguments), in the same package
+    Bin(PathBuf, String, Vec<String>),
+}
+
+/// D7 and D10.9: the main line as a nested pnpm call ghostrun can resolve itself.
+fn nested(ctx: &Ctx, main: &str) -> Option<Nested> {
     let n = elide::parse(main)?;
+    // `pnpm <name>`, no script of that name: pnpm's exec of the binary (only without a
+    // selector, which pnpm's implicit exec mishandles or handles differently by version)
+    if n.dir.is_none() && !n.run && ctx.manifest.script(&n.script).is_none() {
+        let path = find_bin(&n.script, &bin_dirs(ctx.pkg_dir, ctx.root))?;
+        return Some(Nested::Bin(path, n.script, n.fixed));
+    }
     // where `--filter ./x` points differs between pnpm versions outside the workspace root
     if n.filter && ctx.root != Some(ctx.pkg_dir) {
         return None;
@@ -181,7 +256,7 @@ fn nested(ctx: &Ctx, main: &str) -> Option<(PathBuf, String, Vec<String>)> {
     };
     let target = Manifest::load(&dir).ok()?;
     target.script(&n.script)?;
-    Some((dir, n.script, n.fixed))
+    Some(Nested::Script(dir, n.script, n.fixed))
 }
 
 /// `a/./b/../c` -> `a/c`, lexically (as Node's path.resolve does).

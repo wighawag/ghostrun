@@ -6,6 +6,7 @@ Run a `package.json` script the way `pnpm run` does, then become the command: no
 grun dev                    # like `pnpm run dev`
 grun -C contracts node:local --port 8546
 grun --filter ./web dev     # pnpm's spelling, path selectors only
+grun hardhat node           # no `hardhat` script: node_modules/.bin/hardhat, like `pnpm hardhat node`
 grun                        # list the scripts
 ```
 
@@ -17,7 +18,7 @@ grun                        # list the scripts
 
 ghostrun sets up what pnpm would (the PATH with `node_modules/.bin`, the `npm_package_*` and `npm_lifecycle_*` variables, `INIT_CWD`, pre and post scripts), then replaces itself (`execve`) with `sh -c "<script> <args>"`, having written `exec` before the line's last command when the line is a plain command or a `&&` chain of them (`a && b` runs as `a && exec b`), so that even a shell that would not do it on its own (Debian's dash) replaces itself with it. What is left running is the tool itself, under the pid ghostrun started with: signals reach it directly and its exit status (or death by signal) is the caller's.
 
-A script line that only calls another script through pnpm (`pnpm --filter ./contracts node:local`, `pnpm -C web dev`, `pnpm run build`) is resolved by ghostrun itself, so a root script delegating to a package does not start pnpm either. Anything else in a script (`&&`, quotes, other pnpm options, `pnpm exec`, ...) runs through `sh` exactly as with pnpm.
+A script line that only calls another script through pnpm (`pnpm --filter ./contracts node:local`, `pnpm -C web dev`, `pnpm run build`), or a binary through pnpm (`pnpm hardhat compile`), is resolved by ghostrun itself, so a root script delegating to a package does not start pnpm either. Anything else in a script (`&&`, quotes, other pnpm options, `pnpm exec`, ...) runs through `sh` exactly as with pnpm.
 
 ## Install
 
@@ -51,25 +52,26 @@ npm i -g ghostrun           # the npm package, its Node launcher replacing itsel
 A global `grun` replaces `pnpm run` in any project, without the pnpm process that `pnpm run` keeps alive for as long as the script runs:
 
 - `grun start` starts a dev stack with nothing of pnpm left under your terminal. With the zellij layout below, no pnpm process is left in the whole stack, unless a script itself starts one.
-- grun has no commands of its own, so every name is a script: `grun deploy`, `grun install`, `grun test`, `grun publish` run the scripts of those names, where `pnpm deploy` (or `install`, `publish`, ...) would run pnpm's own command and you have to remember `pnpm run deploy`.
+- grun has no commands of its own, so every name is a script (or a binary): `grun deploy`, `grun install`, `grun test`, `grun publish` run the scripts of those names, where `pnpm deploy` (or `install`, `publish`, ...) would run pnpm's own command and you have to remember `pnpm run deploy`.
 
 The global copy is for what you type. A project's scripts and layouts still use the project's own pinned `ghostrun` (its `node_modules/.bin`, first in the PATH grun gives a script, as pnpm does), so everyone runs the same version.
 
 ## Usage
 
 ```
-grun [-C <dir> | --dir <dir> | --filter <path>] <script> [args...]
+grun [-C <dir> | --dir <dir> | --filter <path>] <script | binary> [args...]
 ```
 
 - The package is the one in the current directory (no search upward, as pnpm), or in `<dir>`.
 - Options come before the script name. Everything after it, `--` included, is appended to the script line, quoted the way pnpm quotes it.
-- `pre<script>` and `post<script>` run as with pnpm. With a post script, ghostrun stays as a small parent while the main command runs (relaying SIGINT, SIGTERM, SIGHUP, SIGQUIT), then becomes the post script.
-- Exit status: the command's own. ghostrun's own failures: 1 when there is no `package.json` or no such script (pnpm's status), 2 for a usage error or a refused setting, 127 when the shell cannot be started.
+- No script of that name: grun runs the binary of that name from `node_modules/.bin` (the package's, then each enclosing `node_modules` level's, then the workspace root's), as `pnpm <name>` does, with the script environment (minus `npm_lifecycle_*`, plus `PNPM_PACKAGE_NAME`), the arguments passed as they are and no shell: grun becomes the binary. A script always wins over a binary. Unlike pnpm, only those `.bin` directories are searched, not the whole PATH, so `grun test` without a `test` script never runs the system's `test`. A script line that is just `pnpm <binary> [args]` is resolved the same way, without starting pnpm.
+- `pre<script>` and `post<script>` run as with pnpm (not around a binary). With a post script, ghostrun stays as a small parent while the main command runs (relaying SIGINT, SIGTERM, SIGHUP, SIGQUIT), then becomes the post script.
+- Exit status: the command's own. ghostrun's own failures: 1 when there is no `package.json` or no such script or binary (pnpm's status), 2 for a usage error or a refused setting, 127 when the shell cannot be started.
 - Windows: the script runs through `%ComSpec% /d /s /c` as with pnpm, and ghostrun waits for it (Windows has no `exec`).
 
 ### What it does not do
 
-ghostrun runs one script of one package. It does not install, check that dependencies are up to date (`verify-deps-before-run`), run scripts recursively or in several packages (`-r`, name or dependency `--filter` selectors), fall back to a binary when no script has the name, or print a banner. `npm_execpath` and `npm_config_user_agent` are passed through when inherited and otherwise left unset, since ghostrun is not a package manager.
+ghostrun runs one script (or binary) of one package. It does not install, check that dependencies are up to date (`verify-deps-before-run`), run scripts recursively or in several packages (`-r`, name or dependency `--filter` selectors), run programs from outside `node_modules/.bin` (`pnpm exec` style), or print a banner. `npm_execpath` and `npm_config_user_agent` are passed through when inherited and otherwise left unset, since ghostrun is not a package manager.
 
 If the package's or the workspace's `.npmrc` sets `script-shell`, `shell-emulator`, `enable-pre-post-scripts`, `node-options` or `unsafe-perm` (or `pnpm-workspace.yaml` their camelCase forms), ghostrun refuses to run rather than silently behave differently from pnpm.
 

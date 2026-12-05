@@ -13,6 +13,9 @@ pub struct Nested {
     /// the directory came from `--filter` / `-F` (relative to the cwd in pnpm 10 and
     /// up to 11.25, to the workspace root in 11.29), not `-C` / `--dir`
     pub filter: bool,
+    /// the line says `run` (then a name that is not a script is pnpm's error, not a
+    /// binary: D10.9)
+    pub run: bool,
 }
 
 /// pnpm 11.25.0's command names and aliases (and pnpm 10's `server`, `stop`, the
@@ -197,6 +200,7 @@ pub fn parse(line: &str) -> Option<Nested> {
                     script: t.to_string(),
                     fixed: tokens[i + 1..].iter().map(|s| s.to_string()).collect(),
                     filter,
+                    run: explicit_run,
                 });
             }
         }
@@ -242,6 +246,14 @@ mod tests {
         assert!(super::parse("pnpm -F ./a dev").unwrap().filter);
         assert!(!super::parse("pnpm -C a dev").unwrap().filter);
         assert!(!super::parse("pnpm --dir=a dev").unwrap().filter);
+    }
+
+    #[test]
+    fn run_flag() {
+        assert!(super::parse("pnpm run dev").unwrap().run);
+        assert!(super::parse("pnpm --filter ./a run dev").unwrap().run);
+        assert!(!super::parse("pnpm hardhat node").unwrap().run);
+        assert!(!super::parse("pnpm -C a dev").unwrap().run);
     }
 
     #[test]

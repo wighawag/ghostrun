@@ -13,7 +13,8 @@ const tricky = ['a b', '$HOME', "it's", '', '*', 'a"b', 'x\ny', '--flag=1', '-x'
 
 // [title, cwd (relative to the fixture), grun arguments, inherited variables, elided]
 // elided: true when grun must resolve the nested pnpm call itself (then no stage has
-// npm_execpath, which only pnpm sets: D6), false when it must leave it to pnpm
+// npm_execpath or npm_config_user_agent, which only pnpm sets: D6; pnpm 11.25's exec sets
+// only the second), false when it must leave it to pnpm
 const cases = [
 	['a script in the cwd', 'packages/a', ['dump']],
 	['arguments, quoted as pnpm does', 'packages/a', ['dump', ...tricky]],
@@ -49,6 +50,9 @@ const cases = [
 	['not elided: another option', '.', ['a:silent'], {}, false],
 	['not elided: the inner script is missing', '.', ['a:missing']],
 	['not elided: --filter outside the workspace root (where pnpm versions differ)', 'packages/a', ['fsub']],
+	['elided: pnpm <bin> fixed args (D10.9)', 'packages/a', ['callbin', 'extra', 'two words'], {}, true],
+	['elided: pnpm <bin> of the workspace root (D10.9)', '.', ['nestedroot'], {}, true],
+	['not elided: pnpm run <bin> fails (D10.9)', 'packages/a', ['callbinrun']],
 	[
 		'inherited variables',
 		'packages/a',
@@ -70,6 +74,69 @@ const cases = [
 	],
 ];
 
+// D10: `grun <name>` against `pnpm <name>` (pnpm's implicit exec) when no script has the
+// name. grun's environment is the script one without npm_lifecycle_* (D10.3): a superset
+// of pnpm's exec environment, every variable pnpm sets having the same value.
+const binOnlyGrun = /^(npm_package_|INIT_CWD$|PNPM_SCRIPT_SRC_DIR$|NODE$|npm_node_execpath$)/;
+const binCases = [
+	['a binary of the package', 'packages/a', ['abin', 'p', 'q'], 'abin'],
+	['arguments verbatim, no shell', 'packages/a', ['abin', 'a b', '$HOME', "it's", '', '*', 'a"b', 'x\ny', 'é', '\\', '!', '#c', '~', 'a=b', "''"], 'abin'],
+	['the workspace root binary at the root', '.', ['abin'], 'root-abin'],
+	['the workspace root binary from a package', 'packages/a', ['rootbin', 'r'], 'rootbin'],
+	['no pre or post for a binary (D10.5)', 'packages/a', ['zz'], 'zz'],
+	['--dir= selects the package', '.', ['--dir=packages/a', 'abin'], 'abin'],
+];
+
+describe('the bin fallback: grun <bin> and pnpm <bin> (D10)', {skip: process.platform === 'win32' && 'the fixture binaries are Unix scripts'}, () => {
+	let fx;
+	before(() => (fx = fixture()));
+	after(() => fx.cleanup());
+	const opts = (cwd) => ({cwd: `${fx.dir}/${cwd}`, env: baseEnv({DUMP_TO: fx.dumpFile}), dumpFile: fx.dumpFile});
+
+	for (const [title, cwd, args, tag] of binCases) {
+		for (const [name, pnpm] of comparators) {
+			test(`${title} (${name})`, () => {
+				const p = run(pnpm, args, opts(cwd));
+				const g = run(grunBin, args, opts(cwd));
+				assert.equal(p.status, 0, p.stderr.slice(0, 500));
+				assert.equal(g.status, 0, g.stderr.slice(0, 500));
+				assert.equal(p.dumps.length, 1);
+				assert.equal(g.dumps.length, 1);
+				const [P, G] = [normalize(p.dumps[0]), normalize(g.dumps[0])];
+				assert.equal(G.argv[0], tag);
+				assert.deepEqual(G.argv, P.argv);
+				assert.equal(G.cwd, P.cwd);
+				for (const [k, v] of Object.entries(P.env)) assert.equal(G.env[k], v, k);
+				for (const k of Object.keys(G.env)) if (!(k in P.env)) assert.match(k, binOnlyGrun);
+				assert.ok(G.env.npm_package_name, 'the package variables are set');
+				assert.equal(G.env.npm_lifecycle_event, undefined, 'no script runs');
+				assert.equal(G.env.npm_lifecycle_script, undefined, 'no script runs');
+				assert.equal(G.env.PNPM_PACKAGE_NAME, G.env.npm_package_name);
+			});
+		}
+	}
+
+	for (const [name, pnpm] of comparators) {
+		test(`a script wins over a binary of the same name (${name})`, () => {
+			const p = run(pnpm, ['both'], opts('packages/a'));
+			const g = run(grunBin, ['both'], opts('packages/a'));
+			assert.equal(g.status, 0);
+			assert.equal(g.dumps.length, 1);
+			assert.deepEqual(g.dumps[0].argv, ['from-script']);
+			assert.deepEqual(normalize(g.dumps[0]), normalize(p.dumps[0]));
+		});
+
+		test(`neither a script nor a binary: status 1 (D10.7) (${name})`, () => {
+			const p = run(pnpm, ['nosuchbin'], opts('packages/a'));
+			const g = run(grunBin, ['nosuchbin'], opts('packages/a'));
+			assert.ok([1, 254].includes(p.status), `pnpm 11: 1, pnpm 10: 254 (got ${p.status})`);
+			assert.equal(g.status, 1);
+			assert.match(g.stderr, /no script or binary "nosuchbin"/);
+			assert.equal(g.dumps.length, 0);
+		});
+	}
+});
+
 describe('grun and pnpm see the same', () => {
 	let fx;
 	before(() => (fx = fixture()));
@@ -86,7 +153,7 @@ describe('grun and pnpm see the same', () => {
 				assert.equal(g.dumps.length, p.dumps.length, 'number of stages that ran');
 				if (elided !== undefined) {
 					assert.ok(g.dumps.length > 0);
-					for (const d of g.dumps) assert.equal(d.env.npm_execpath === undefined, elided, elided ? 'pnpm was started' : 'pnpm was not started');
+					for (const d of g.dumps) assert.equal(d.env.npm_execpath === undefined && d.env.npm_config_user_agent === undefined, elided, elided ? 'pnpm was started' : 'pnpm was not started');
 				}
 				for (let i = 0; i < p.dumps.length; i++) {
 					assert.deepEqual(normalize(g.dumps[i], inherited), normalize(p.dumps[i], inherited), `stage ${i + 1}`);

@@ -57,7 +57,8 @@ jobs:
       - run: cargo build --release
       - run: cargo test
       # a smoke test (D5): spawn and wait through cmd.exe, pnpm's JSON quoting, the
-      # npm_* variables, the exit status, pre/post, an elided nested pnpm call
+      # npm_* variables, the exit status, pre/post, an elided nested pnpm call, the bin
+      # fallback through a .cmd shim (D10)
       - name: smoke test
         shell: bash
         run: |
@@ -74,7 +75,8 @@ jobs:
             "args":"node -e \"console.log(JSON.stringify(process.argv.slice(1)))\"",
             "name":"node -e \"console.log(process.env.npm_package_name + ' ' + process.env.npm_lifecycle_event)\"",
             "fail":"exit 3",
-            "seq":"echo main","preseq":"echo pre","postseq":"echo post"}}
+            "seq":"echo main","preseq":"echo pre","postseq":"echo post",
+            "callbin":"pnpm abin fixed"}}
           JSON
           out=$("$bin/grun.exe" -C packages/a args 'a b' 'q"x')
           echo "args: $out"
@@ -87,5 +89,12 @@ jobs:
           test "$out" = "pre main post "
           out=$("$bin/grun.exe" a:args x)
           test "$out" = '["x"]'
+          mkdir -p packages/a/node_modules/.bin
+          printf '@node -e "console.log(JSON.stringify([process.env.npm_package_name, ...process.argv.slice(1)]))" %%*\r\n' > packages/a/node_modules/.bin/abin.cmd
+          out=$("$bin/grun.exe" -C packages/a abin 'a b' x)
+          echo "bin: $out"
+          test "$out" = '["@x/a","a b","x"]'
+          out=$("$bin/grun.exe" -C packages/a callbin y)
+          test "$out" = '["@x/a","fixed","y"]'
           out=$("$bin/ghostrun.exe" --version)
           echo "$out"

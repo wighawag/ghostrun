@@ -20,6 +20,7 @@
 		"a:nested": "pnpm --filter ./packages/a nested",
 		"a:exit3": "pnpm --filter ./packages/a exit3",
 		"b:dump": "pnpm --filter ./packages/b dump",
+		"nestedroot": "pnpm rootbin y",
 		"loop": "pnpm loop"
 	}
 }

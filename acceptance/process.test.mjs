@@ -55,6 +55,9 @@ describe('the process tree and signals', {skip: !unix && 'Unix only'}, () => {
 		['an elided root script', ['a:sleep'], '.'],
 		['a shell that does not exec by itself', ['sleep'], 'packages/n'],
 		['a && chain, with a shell that does not exec by itself', ['chain'], 'packages/n'],
+		['a binary, no script of that name (D10)', ['trapbin'], 'packages/a'],
+		['an elided pnpm <bin> line (D10.9)', ['callbintrap'], 'packages/a'],
+		['an elided pnpm <bin> line, with a shell that does not exec by itself', ['callbin'], 'packages/n'],
 	]) {
 		test(`grun becomes the command: ${title}`, async () => {
 			const {child, done, info} = await started(grunBin, args, cwd);
@@ -140,6 +143,17 @@ describe('the process tree and signals', {skip: !unix && 'Unix only'}, () => {
 			assert.equal(alive(info.pid), false);
 		});
 	}
+
+	test('an elided pnpm <bin> with a post script: the binary is grun\'s child, no shell, signals relayed', async () => {
+		const {child, done, info} = await started(grunBin, ['callbinpost'], 'packages/a');
+		assert.equal(info.ppid, child.pid, 'the binary is grun\'s own child');
+		assert.match(commOf(child.pid), /^(grun|ghostrun)$/);
+		process.kill(child.pid, 'SIGTERM');
+		const r = await done;
+		assert.equal(r.status, 7);
+		assert.deepEqual(trapInfo(fx.trapFile).slice(1), [{signal: 'SIGTERM'}]);
+		assert.deepEqual(readDumps(fx.dumpFile), [], 'post does not run after a failure');
+	});
 
 	test('pre and main run as children, the last stage (post) is exec\'d', async () => {
 		const {rmSync} = await import('node:fs');
