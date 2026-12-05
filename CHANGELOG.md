@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-05)
 
 Bin fallback (spec D10): when the package has no script of that name, `grun <name>` runs the binary `<name>` from `node_modules/.bin` (the package's, enclosing levels', the workspace root's), as `pnpm <name>` does, and becomes it (`execve`, no shell, arguments verbatim), with the script environment minus `npm_lifecycle_*` plus `PNPM_PACKAGE_NAME`. Unlike pnpm, the whole PATH is not searched. A script line that is exactly `pnpm <binary> [plain args]` is resolved the same way, without starting pnpm. The missing-name message is now "no script or binary".
 
