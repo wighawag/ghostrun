@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 (unreleased)
+## 0.3.0 (2026-12-05)
 
 Breaking: script lines are no longer rewritten (spec D11). A nested `pnpm` call in a script (`pnpm --filter ./contracts node:local`, `pnpm run build`, `pnpm hardhat compile`) now runs real pnpm through `sh`, exactly as under pnpm, instead of being resolved by ghostrun (D7 of 0.1.0, D10.9 of 0.2.0). To keep pnpm out of the process tree, write `grun` in the scripts (`grun --filter ./contracts node:local`) and call binaries directly (`hardhat compile`). The bin fallback on grun's command line (`grun hardhat node`) stays.
 
