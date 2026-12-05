@@ -3,6 +3,7 @@
 // relays signals then, and ends with the command's own status or signal.
 
 import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {after, before, describe, test as nodeTest} from 'node:test';
@@ -52,12 +53,10 @@ describe('the process tree and signals', {skip: !unix && 'Unix only'}, () => {
 
 	for (const [title, args, cwd] of [
 		['a plain script', ['sleep'], 'packages/a'],
-		['an elided root script', ['a:sleep'], '.'],
+		['a root script calling grun (grun, sh, grun, the command: one pid)', ['g:a:sleep'], '.'],
 		['a shell that does not exec by itself', ['sleep'], 'packages/n'],
 		['a && chain, with a shell that does not exec by itself', ['chain'], 'packages/n'],
 		['a binary, no script of that name (D10)', ['trapbin'], 'packages/a'],
-		['an elided pnpm <bin> line (D10.9)', ['callbintrap'], 'packages/a'],
-		['an elided pnpm <bin> line, with a shell that does not exec by itself', ['callbin'], 'packages/n'],
 	]) {
 		test(`grun becomes the command: ${title}`, async () => {
 			const {child, done, info} = await started(grunBin, args, cwd);
@@ -144,15 +143,22 @@ describe('the process tree and signals', {skip: !unix && 'Unix only'}, () => {
 		});
 	}
 
-	test('an elided pnpm <bin> with a post script: the binary is grun\'s child, no shell, signals relayed', async () => {
-		const {child, done, info} = await started(grunBin, ['callbinpost'], 'packages/a');
-		assert.equal(info.ppid, child.pid, 'the binary is grun\'s own child');
-		assert.match(commOf(child.pid), /^(grun|ghostrun)$/);
-		process.kill(child.pid, 'SIGTERM');
-		const r = await done;
-		assert.equal(r.status, 7);
-		assert.deepEqual(trapInfo(fx.trapFile).slice(1), [{signal: 'SIGTERM'}]);
-		assert.deepEqual(readDumps(fx.dumpFile), [], 'post does not run after a failure');
+	test('a nested pnpm call is pnpm\'s: it stays as the command\'s parent', async () => {
+		const {child, done, info} = await started(grunBin, ['a:sleep'], '.');
+		try {
+			assert.notEqual(info.pid, child.pid);
+			// from the command's parent up to grun's pid (which became sh, then pnpm): pnpm
+			const chain = [];
+			for (let pid = info.ppid; pid && chain.length < 8; ) {
+				chain.push(argsOf(pid) ?? '');
+				if (pid === child.pid) break;
+				pid = Number(spawnSync('ps', ['-o', 'ppid=', '-p', String(pid)], {encoding: 'utf8'}).stdout.trim());
+			}
+			assert.ok(chain.some((a) => /pnpm/.test(a)), chain.join(' <- '));
+		} finally {
+			process.kill(info.pid, 'SIGTERM');
+		}
+		await done;
 	});
 
 	test('pre and main run as children, the last stage (post) is exec\'d', async () => {

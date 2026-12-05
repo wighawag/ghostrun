@@ -1,6 +1,5 @@
 //! From a package and a script name to the stages to run (spec 3.2 to 3.4).
 
-use crate::elide;
 use crate::env::{Env, bin_dirs, find_bin, prepend_path, strip_inherited, which};
 use crate::manifest::Manifest;
 use crate::quote::append_args;
@@ -44,8 +43,6 @@ pub enum PlanError {
     Refused(String),
 }
 
-const MAX_DEPTH: usize = 16;
-
 /// The nearest directory at or above `dir` holding `pnpm-workspace.yaml`.
 pub fn workspace_root(dir: &Path) -> Option<PathBuf> {
     dir.ancestors()
@@ -55,28 +52,11 @@ pub fn workspace_root(dir: &Path) -> Option<PathBuf> {
 
 pub fn plan(
     pkg_dir: &Path,
-    script: &str,
-    args: &[String],
-    init_cwd: &Path,
-    inherited: &Env,
-) -> Result<Vec<Stage>, PlanError> {
-    plan_at(pkg_dir, script, args, init_cwd, inherited, 0)
-}
-
-fn plan_at(
-    pkg_dir: &Path,
     name: &str,
     args: &[String],
     init_cwd: &Path,
     inherited: &Env,
-    depth: usize,
 ) -> Result<Vec<Stage>, PlanError> {
-    if depth > MAX_DEPTH {
-        return Err(PlanError::NotFound(format!(
-            "scripts nest deeper than {MAX_DEPTH} levels (a script calling itself?), at \"{name}\" in {}",
-            pkg_dir.display()
-        )));
-    }
     let manifest = Manifest::load(pkg_dir).map_err(PlanError::NotFound)?;
     let root = workspace_root(pkg_dir);
     settings::check(pkg_dir, root.as_deref()).map_err(PlanError::Refused)?;
@@ -127,38 +107,7 @@ fn plan_at(
         stages.extend(ctx.stage(&pre, line));
     }
 
-    match nested(&ctx, &main) {
-        Some(Nested::Bin(path, bin, fixed)) => {
-            // D10.9: the binary in the outer stage's environment, as pnpm's exec leaves it
-            let env = ctx.with_exec_name(ctx.env(name, &append_args(&main, args)));
-            let mut all_args = fixed;
-            all_args.extend_from_slice(args);
-            stages.push(Stage {
-                dir: pkg_dir.to_path_buf(),
-                env,
-                run: Run::Bin {
-                    path,
-                    name: bin,
-                    args: all_args,
-                },
-            });
-        }
-        Some(Nested::Script(dir, script, nested_args)) => {
-            // the inner pnpm's own stages, on top of the environment the outer stage would have
-            let outer = ctx.env(name, &append_args(&main, args));
-            let mut all_args = nested_args;
-            all_args.extend_from_slice(args);
-            stages.extend(plan_at(
-                &dir,
-                &script,
-                &all_args,
-                pkg_dir,
-                &outer,
-                depth + 1,
-            )?);
-        }
-        None => stages.extend(ctx.stage(name, &append_args(&main, args))),
-    }
+    stages.extend(ctx.stage(name, &append_args(&main, args)));
 
     if let Some(line) = manifest.script(&post)
         && !main.contains(&post)
@@ -228,35 +177,6 @@ impl Ctx<'_> {
         }
         env
     }
-}
-
-enum Nested {
-    /// D7: (directory, script, fixed arguments)
-    Script(PathBuf, String, Vec<String>),
-    /// D10.9: (binary, name, fixed arguments), in the same package
-    Bin(PathBuf, String, Vec<String>),
-}
-
-/// D7 and D10.9: the main line as a nested pnpm call ghostrun can resolve itself.
-fn nested(ctx: &Ctx, main: &str) -> Option<Nested> {
-    let n = elide::parse(main)?;
-    // `pnpm <name>`, no script of that name: pnpm's exec of the binary (only without a
-    // selector, which pnpm's implicit exec mishandles or handles differently by version)
-    if n.dir.is_none() && !n.run && ctx.manifest.script(&n.script).is_none() {
-        let path = find_bin(&n.script, &bin_dirs(ctx.pkg_dir, ctx.root))?;
-        return Some(Nested::Bin(path, n.script, n.fixed));
-    }
-    // where `--filter ./x` points differs between pnpm versions outside the workspace root
-    if n.filter && ctx.root != Some(ctx.pkg_dir) {
-        return None;
-    }
-    let dir = match &n.dir {
-        Some(d) => normalize(&ctx.pkg_dir.join(d)),
-        None => ctx.pkg_dir.to_path_buf(),
-    };
-    let target = Manifest::load(&dir).ok()?;
-    target.script(&n.script)?;
-    Some(Nested::Script(dir, n.script, n.fixed))
 }
 
 /// `a/./b/../c` -> `a/c`, lexically (as Node's path.resolve does).

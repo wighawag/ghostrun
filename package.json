@@ -1,6 +1,6 @@
 {
 	"name": "ghostrun",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"description": "Run a package.json script the way pnpm run does, then become the command: no package manager process left running (grun, ghostrun)",
 	"publishConfig": {
 		"access": "public"

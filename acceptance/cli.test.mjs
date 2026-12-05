@@ -1,6 +1,6 @@
 // ghostrun's own behaviour, where there is no pnpm to compare with: listing, usage
-// errors, refused settings (D8), the inherited user agent and execpath (D6), the
-// nesting limit, and the `ghostrun` name of the same binary.
+// errors, refused settings (D8), the inherited user agent and execpath (D6), and
+// the `ghostrun` name of the same binary.
 
 import assert from 'node:assert/strict';
 import {existsSync, writeFileSync} from 'node:fs';
@@ -137,12 +137,6 @@ describe('ghostrun on its own', () => {
 		});
 	});
 
-	test('an unbounded nesting is refused', () => {
-		const r = run(grunBin, ['loop'], at('.'));
-		assert.equal(r.status, 1);
-		assert.match(r.stderr, /nest/);
-	});
-
 	describe('D6: npm_execpath and npm_config_user_agent', () => {
 		test('unset when not inherited', () => {
 			const r = run(grunBin, ['dump'], at('packages/a'));
@@ -183,12 +177,12 @@ describe('ghostrun on its own', () => {
 				}
 			});
 		}
-		test('in the package a nested pnpm call names (elided)', async () => {
+		test('in the package of a nested grun call (the inner grun refuses)', async () => {
 			const {rmSync} = await import('node:fs');
 			const p = join(fx.dir, 'packages/a/.npmrc');
 			writeFileSync(p, 'script-shell=/bin/bash\n');
 			try {
-				const r = run(grunBin, ['a:dump'], at('.'));
+				const r = run(grunBin, ['g:a:dump'], at('.'));
 				assert.equal(r.status, 2);
 				assert.match(r.stderr, /packages\/a\/\.npmrc sets script-shell/);
 			} finally {

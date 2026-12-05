@@ -18,7 +18,19 @@ grun                        # list the scripts
 
 ghostrun sets up what pnpm would (the PATH with `node_modules/.bin`, the `npm_package_*` and `npm_lifecycle_*` variables, `INIT_CWD`, pre and post scripts), then replaces itself (`execve`) with `sh -c "<script> <args>"`, having written `exec` before the line's last command when the line is a plain command or a `&&` chain of them (`a && b` runs as `a && exec b`), so that even a shell that would not do it on its own (Debian's dash) replaces itself with it. What is left running is the tool itself, under the pid ghostrun started with: signals reach it directly and its exit status (or death by signal) is the caller's.
 
-A script line that only calls another script through pnpm (`pnpm --filter ./contracts node:local`, `pnpm -C web dev`, `pnpm run build`), or a binary through pnpm (`pnpm hardhat compile`), is resolved by ghostrun itself, so a root script delegating to a package does not start pnpm either. Anything else in a script (`&&`, quotes, other pnpm options, `pnpm exec`, ...) runs through `sh` exactly as with pnpm.
+ghostrun never rewrites a script line: a `pnpm ...` inside a script is real pnpm, as under pnpm. To have no pnpm process at all, use `grun` in the scripts too (with `ghostrun` in the project's devDependencies), and call binaries directly:
+
+```json
+{
+	"scripts": {
+		"contracts:node:local": "grun --filter ./contracts node:local",
+		"web:dev": "grun -C web dev",
+		"compile": "hardhat compile"
+	}
+}
+```
+
+A root script calling `grun` keeps nothing alive either: grun becomes `sh`, which becomes the inner grun, which becomes the command, all in one pid. Those scripts still work with `pnpm run`.
 
 ## Install
 
@@ -64,7 +76,7 @@ grun [-C <dir> | --dir <dir> | --filter <path>] <script | binary> [args...]
 
 - The package is the one in the current directory (no search upward, as pnpm), or in `<dir>`.
 - Options come before the script name. Everything after it, `--` included, is appended to the script line, quoted the way pnpm quotes it.
-- No script of that name: grun runs the binary of that name from `node_modules/.bin` (the package's, then each enclosing `node_modules` level's, then the workspace root's), as `pnpm <name>` does, with the script environment (minus `npm_lifecycle_*`, plus `PNPM_PACKAGE_NAME`), the arguments passed as they are and no shell: grun becomes the binary. A script always wins over a binary. Unlike pnpm, only those `.bin` directories are searched, not the whole PATH, so `grun test` without a `test` script never runs the system's `test`. A script line that is just `pnpm <binary> [args]` is resolved the same way, without starting pnpm.
+- No script of that name: grun runs the binary of that name from `node_modules/.bin` (the package's, then each enclosing `node_modules` level's, then the workspace root's), as `pnpm <name>` does, with the script environment (minus `npm_lifecycle_*`, plus `PNPM_PACKAGE_NAME`), the arguments passed as they are and no shell: grun becomes the binary. A script always wins over a binary. Unlike pnpm, only those `.bin` directories are searched, not the whole PATH, so `grun test` without a `test` script never runs the system's `test`.
 - `pre<script>` and `post<script>` run as with pnpm (not around a binary). With a post script, ghostrun stays as a small parent while the main command runs (relaying SIGINT, SIGTERM, SIGHUP, SIGQUIT), then becomes the post script.
 - Exit status: the command's own. ghostrun's own failures: 1 when there is no `package.json` or no such script or binary (pnpm's status), 2 for a usage error or a refused setting, 127 when the shell cannot be started.
 - Windows: the script runs through `%ComSpec% /d /s /c` as with pnpm, and ghostrun waits for it (Windows has no `exec`).
@@ -85,7 +97,7 @@ pane name="local node" command="grun" {
 }
 ```
 
-instead of `command="pnpm"`: the root script `pnpm run --filter ./contracts node:local` is resolved by ghostrun, and the pane is left running only the node itself.
+instead of `command="pnpm"`, with the root script written `grun --filter ./contracts node:local`: the pane is left running only the node itself.
 
 ## Development
 

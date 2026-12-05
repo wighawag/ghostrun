@@ -61,6 +61,10 @@ export function fixture() {
 		dumpBin(bin, 'list', 'list-bin');
 		dumpBin(rbin, 'abin', 'root-abin');
 		dumpBin(rbin, 'rootbin', 'rootbin');
+		// the grun under test, as a project with ghostrun in its devDependencies has it (a
+		// script, not a symlink: pnpm 11.29's implicit install removes a symlink it did not make)
+		writeFileSync(join(rbin, 'grun'), `#!/bin/sh\nexec '${grunBin}' "$@"\n`);
+		chmodSync(join(rbin, 'grun'), 0o755);
 		// not executable: not a binary
 		writeFileSync(join(bin, 'noexec'), `#!/bin/sh\nexec node '${join(dir, 'dump.mjs')}' noexec\n`);
 		chmodSync(join(bin, 'noexec'), 0o644);

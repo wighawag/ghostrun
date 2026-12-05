@@ -11,10 +11,10 @@ if (process.env.PNPM10_CMD) comparators.push(['pnpm 10', process.env.PNPM10_CMD]
 
 const tricky = ['a b', '$HOME', "it's", '', '*', 'a"b', 'x\ny', '--flag=1', '-x', 'é', '\\', '!', '#c', '~', 'a=b', "''", "a'"];
 
-// [title, cwd (relative to the fixture), grun arguments, inherited variables, elided]
-// elided: true when grun must resolve the nested pnpm call itself (then no stage has
-// npm_execpath or npm_config_user_agent, which only pnpm sets: D6; pnpm 11.25's exec sets
-// only the second), false when it must leave it to pnpm
+// [title, cwd (relative to the fixture), grun arguments, inherited variables, inner]
+// inner: 'pnpm' when the script's nested `pnpm` call must really run pnpm under grun (then
+// its stages see npm_execpath or npm_config_user_agent, which only pnpm sets: D6; pnpm
+// 11.25's exec sets only the second), 'grun' when no pnpm runs under grun
 const cases = [
 	['a script in the cwd', 'packages/a', ['dump']],
 	['arguments, quoted as pnpm does', 'packages/a', ['dump', ...tricky]],
@@ -36,23 +36,20 @@ const cases = [
 	['start without a start script runs server.js', 'packages/b', ['start']],
 	['a workspace project inside another', 'packages/a/sub', ['dump']],
 	['the root package', '.', ['dump', 'r']],
-	['elided: pnpm --filter <path> <script>', '.', ['a:dump', 'x y', '--z'], {}, true],
-	['elided: pnpm run --filter <path> <script>', '.', ['a:dump:run'], {}, true],
-	['elided: pnpm --filter <path> run <script>', '.', ['a:dump:run2', 'q'], {}, true],
-	['elided: pnpm -C <path> <script> fixed args', '.', ['a:dump:C', 'z'], {}, true],
-	['elided: pnpm --dir=<path> <script>', '.', ['a:dump:dir'], {}, true],
-	['elided: pnpm <script> in the same package', '.', ['self'], {}, true],
-	['elided: pnpm run <script> fixed', '.', ['self:run', 'x'], {}, true],
-	['elided: with pre and post', '.', ['a:withpre', 'q'], {}, true],
-	['elided twice', '.', ['a:nested', 'deep'], {}, true],
-	['elided: exit status', '.', ['a:exit3']],
-	['not elided: quoted token', '.', ['a:quoted'], {}, false],
-	['not elided: another option', '.', ['a:silent'], {}, false],
-	['not elided: the inner script is missing', '.', ['a:missing']],
-	['not elided: --filter outside the workspace root (where pnpm versions differ)', 'packages/a', ['fsub']],
-	['elided: pnpm <bin> fixed args (D10.9)', 'packages/a', ['callbin', 'extra', 'two words'], {}, true],
-	['elided: pnpm <bin> of the workspace root (D10.9)', '.', ['nestedroot'], {}, true],
-	['not elided: pnpm run <bin> fails (D10.9)', 'packages/a', ['callbinrun']],
+	// a nested pnpm call is pnpm's (D7 reversed in 0.3.0): grun runs the line through sh
+	['nested pnpm: pnpm --filter <path> <script>', '.', ['a:dump', 'x y', '--z'], {}, 'pnpm'],
+	['nested pnpm: pnpm run --filter <path> <script>', '.', ['a:dump:run'], {}, 'pnpm'],
+	['nested pnpm: pnpm -C <path> <script> fixed args', '.', ['a:dump:C', 'z'], {}, 'pnpm'],
+	['nested pnpm: pnpm <script> in the same package', '.', ['self'], {}, 'pnpm'],
+	['nested pnpm: with pre and post', '.', ['a:withpre', 'q'], {}, 'pnpm'],
+	['nested pnpm twice', '.', ['a:nested', 'deep'], {}, 'pnpm'],
+	['nested pnpm: exit status', '.', ['a:exit3']],
+	['nested pnpm: the inner script is missing', '.', ['a:missing']],
+	['nested pnpm: pnpm <bin>', 'packages/a', ['callbin', 'extra', 'two words'], {}, 'pnpm'],
+	['nested pnpm: pnpm <bin> of the workspace root', '.', ['nestedroot'], {}, 'pnpm'],
+	['nested pnpm: pnpm run <bin> fails', 'packages/a', ['callbinrun']],
+	// what a project writes instead: grun in its scripts
+	['nested grun: grun --filter <path> <script>', '.', ['g:a:dump', 'x'], {}, 'grun'],
 	[
 		'inherited variables',
 		'packages/a',
@@ -142,7 +139,7 @@ describe('grun and pnpm see the same', () => {
 	before(() => (fx = fixture()));
 	after(() => fx.cleanup());
 
-	for (const [title, cwd, args, inherited = {}, elided] of cases) {
+	for (const [title, cwd, args, inherited = {}, inner] of cases) {
 		if (process.platform === 'win32' && 'Path' in inherited) continue;
 		for (const [name, pnpm] of comparators) {
 			test(`${title} (${name})`, () => {
@@ -151,9 +148,9 @@ describe('grun and pnpm see the same', () => {
 				const g = run(grunBin, args, opts);
 				assert.equal(g.status, p.status, `status (pnpm stderr: ${p.stderr.slice(0, 500)}; grun stderr: ${g.stderr.slice(0, 500)})`);
 				assert.equal(g.dumps.length, p.dumps.length, 'number of stages that ran');
-				if (elided !== undefined) {
+				if (inner !== undefined) {
 					assert.ok(g.dumps.length > 0);
-					for (const d of g.dumps) assert.equal(d.env.npm_execpath === undefined && d.env.npm_config_user_agent === undefined, elided, elided ? 'pnpm was started' : 'pnpm was not started');
+					for (const d of g.dumps) assert.equal(d.env.npm_execpath !== undefined || d.env.npm_config_user_agent !== undefined, inner === 'pnpm', inner === 'pnpm' ? 'pnpm was not started' : 'pnpm was started');
 				}
 				for (let i = 0; i < p.dumps.length; i++) {
 					assert.deepEqual(normalize(g.dumps[i], inherited), normalize(p.dumps[i], inherited), `stage ${i + 1}`);

@@ -21,6 +21,7 @@
 		"a:exit3": "pnpm --filter ./packages/a exit3",
 		"b:dump": "pnpm --filter ./packages/b dump",
 		"nestedroot": "pnpm rootbin y",
-		"loop": "pnpm loop"
+		"g:a:dump": "grun --filter ./packages/a dump",
+		"g:a:sleep": "grun --filter ./packages/a sleep"
 	}
 }

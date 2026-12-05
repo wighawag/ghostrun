@@ -1,7 +1,6 @@
 //! ghostrun: run a `package.json` script the way `pnpm run` does, then become the
 //! command. See spec/ghostrun.md.
 
-pub mod elide;
 pub mod env;
 mod exec;
 pub mod manifest;
@@ -66,7 +65,7 @@ fn parse(argv: Vec<String>) -> Result<Parsed, String> {
                 if v.is_empty() {
                     return Err(format!("{opt} needs a directory"));
                 }
-                if opt == "--filter" && !elide::is_path_selector(&v) {
+                if opt == "--filter" && !is_path_selector(&v) {
                     return Err(format!(
                         "--filter {v}: only a path selector is supported (./dir or ../dir); use pnpm for name or dependency selectors"
                     ));
@@ -151,7 +150,40 @@ pub fn main(name: &str) -> ! {
     }
 }
 
+/// A `--filter` value naming exactly one directory: `.`, `..`, `./x`, `../x`, without
+/// pnpm's dependency (`...`), glob or other selector syntax. (pnpm 10 and 11 select
+/// exactly the project in that directory, not the projects under it: measured.)
+pub fn is_path_selector(v: &str) -> bool {
+    (v == "." || v == ".." || v.starts_with("./") || v.starts_with("../"))
+        && !v.contains("...")
+        && !v.contains(['*', '?', '[', ']', '{', '}', '^', '!'])
+}
+
 fn fail(name: &str, code: i32, msg: &str) -> ! {
     eprintln!("{name}: {msg}");
     std::process::exit(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_path_selector;
+
+    #[test]
+    fn path_selectors() {
+        for ok in [".", "..", "./a", "../a/b", "./a/"] {
+            assert!(is_path_selector(ok), "{ok}");
+        }
+        for bad in [
+            "a",
+            "@x/a",
+            "./a...",
+            "...^./a",
+            "./packages/*",
+            "{./a}",
+            "!./a",
+            "./a[1]",
+        ] {
+            assert!(!is_path_selector(bad), "{bad}");
+        }
+    }
 }
