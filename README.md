@@ -85,7 +85,7 @@ grun [-C <dir> | --dir <dir> | --filter <path>] <script | binary> [args...]
 
 ghostrun runs one script (or binary) of one package. It does not install, check that dependencies are up to date (`verify-deps-before-run`), run scripts recursively or in several packages (`-r`, name or dependency `--filter` selectors), run programs from outside `node_modules/.bin` (`pnpm exec` style), or print a banner. `npm_execpath` and `npm_config_user_agent` are passed through when inherited and otherwise left unset, since ghostrun is not a package manager.
 
-If the package's or the workspace's `.npmrc` sets `script-shell`, `shell-emulator`, `enable-pre-post-scripts`, `node-options` or `unsafe-perm` (or `pnpm-workspace.yaml` their camelCase forms), ghostrun refuses to run rather than silently behave differently from pnpm.
+pnpm's settings for running scripts are read where the project's pnpm reads them (its `packageManager` version: pnpm 10 reads `.npmrc` files and `npm_config_*`, pnpm 11 `pnpm-workspace.yaml`, `pnpm_config_*` and its global `config.yaml`): `script-shell`, `node-options` and `enable-pre-post-scripts` are honoured, `unsafe-perm` does nothing (as for `pnpm run`), and `shell-emulator` is refused, since it would interpret the script inside a Node process. Under pnpm 11 an `.npmrc` setting is ignored, as pnpm 11 ignores it, with a note on stderr.
 
 The full behaviour, measured against pnpm 10 and 11, is in [spec/ghostrun.md](spec/ghostrun.md).
 

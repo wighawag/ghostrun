@@ -140,7 +140,12 @@ pub fn main(name: &str) -> ! {
         &cwd,
         &env::Env::from_process(),
     ) {
-        Ok(s) => s,
+        Ok(p) => {
+            for n in &p.notes {
+                eprintln!("{name}: {n}");
+            }
+            p.stages
+        }
         Err(plan::PlanError::NotFound(e)) => fail(name, 1, &e),
         Err(plan::PlanError::Refused(e)) => fail(name, 2, &e),
     };

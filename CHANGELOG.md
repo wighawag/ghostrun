@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0 (2026-12-05)
+
+pnpm's run settings (spec D12, replacing D8's refusals). `unsafe-perm` is no longer refused: `pnpm run` ignores it (it passes `unsafePerm: true` whatever the config), so bleeps-style `.npmrc` files run. `script-shell`, `node-options` and `enable-pre-post-scripts=false` are honoured instead of refused, read where the pnpm named by `packageManager` reads them: pnpm 10 (`pnpm-workspace.yaml`, `npm_config_*`, the package's and the workspace's `.npmrc`, `~/.npmrc`, the global `rc`) or pnpm 11 and later, or no `packageManager` (`pnpm_config_*`, `pnpm-workspace.yaml`, the global `config.yaml`; an `.npmrc` setting is ignored with a note on stderr). `shell-emulator=true` is still refused; its default `false` and `enable-pre-post-scripts=true` are accepted. With `script-shell`, the explicit `exec` is written only for a Bourne shell.
+
 ## 0.3.0 (2026-12-05)
 
 Breaking: script lines are no longer rewritten (spec D11). A nested `pnpm` call in a script (`pnpm --filter ./contracts node:local`, `pnpm run build`, `pnpm hardhat compile`) now runs real pnpm through `sh`, exactly as under pnpm, instead of being resolved by ghostrun (D7 of 0.1.0, D10.9 of 0.2.0). To keep pnpm out of the process tree, write `grun` in the scripts (`grun --filter ./contracts node:local`) and call binaries directly (`hardhat compile`). The bin fallback on grun's command line (`grun hardhat node`) stays.

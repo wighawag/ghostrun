@@ -4,7 +4,9 @@
 
 import assert from 'node:assert/strict';
 import {after, before, describe, test} from 'node:test';
-import {baseEnv, fixture, grunBin, normalize, pnpmArgs, pnpmBin, run} from './lib.mjs';
+import {mkdirSync, readFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {baseEnv, fixture, grunBin, normalize, pnpmArgs, pnpmBin, run, withFiles} from './lib.mjs';
 
 const comparators = [['pnpm', pnpmBin]];
 if (process.env.PNPM10_CMD) comparators.push(['pnpm 10', process.env.PNPM10_CMD]);
@@ -157,5 +159,94 @@ describe('grun and pnpm see the same', () => {
 				}
 			});
 		}
+	}
+});
+
+// D12: the settings ghostrun honours, set in each place pnpm reads them, against pnpm.
+// Each comparator runs with `packageManager` set to its own version (so it does not switch
+// to another pnpm), which is also how ghostrun knows which places count: pnpm 10 reads
+// `.npmrc` files and `npm_config_*`, pnpm 11 neither. HOME and XDG_CONFIG_HOME point to a
+// scratch directory, for the user and global configs.
+describe('pnpm settings: grun and pnpm see the same (D12)', {skip: process.platform === 'win32' && 'the fixture shells are Unix scripts'}, () => {
+	let fx;
+	let home;
+	before(() => {
+		fx = fixture();
+		home = join(fx.dir, 'home');
+		mkdirSync(join(home, '.config'), {recursive: true});
+	});
+	after(() => fx.cleanup());
+
+	const ws = 'packages:\n  - packages/*\n  - packages/a/sub\n';
+	const logsh = () => join(fx.dir, 'shells/logsh');
+	const bash = () => join(fx.dir, 'shells/bash');
+	const NO = '--max-old-space-size=200';
+	// [title, files (relative to the fixture; ~/ is the scratch home), variables, grun arguments]
+	const cases = [
+		['nodeOptions in pnpm-workspace.yaml', () => ({'pnpm-workspace.yaml': ws + `nodeOptions: ${NO}\n`}), {NODE_OPTIONS: '--no-warnings'}, ['withpre', 'x']],
+		['enablePrePostScripts: false in pnpm-workspace.yaml', () => ({'pnpm-workspace.yaml': ws + 'enablePrePostScripts: false\n'}), {}, ['withpre']],
+		['scriptShell in pnpm-workspace.yaml', () => ({'pnpm-workspace.yaml': ws + `scriptShell: ${logsh()}\n`}), {}, ['withpre', 'a b', "it's"]],
+		['scriptShell, a Bourne shell', () => ({'pnpm-workspace.yaml': ws + `scriptShell: ${bash()}\n`}), {}, ['dump', 'x'], ['SHELL_LINE']],
+		['node-options in the workspace .npmrc', () => ({'.npmrc': `node-options=${NO}\n`}), {}, ['dump']],
+		['enable-pre-post-scripts=false in the workspace .npmrc', () => ({'.npmrc': 'enable-pre-post-scripts=false\n'}), {}, ['withpre']],
+		['script-shell in the workspace .npmrc', () => ({'.npmrc': `script-shell=${logsh()}\n`}), {}, ['withpre']],
+		['enable-pre-post-scripts=false in the package .npmrc', () => ({'packages/a/.npmrc': 'enable-pre-post-scripts=false\n'}), {}, ['withpre']],
+		['node-options in ~/.npmrc', () => ({'~/.npmrc': `node-options=${NO}\n`}), {}, ['dump']],
+		['node-options in the global rc', () => ({'~/.config/pnpm/rc': `node-options=${NO}\n`}), {}, ['dump']],
+		['nodeOptions in the global config.yaml', () => ({'~/.config/pnpm/config.yaml': `nodeOptions: ${NO}\n`}), {}, ['dump']],
+		['enablePrePostScripts in the global config.yaml', () => ({'~/.config/pnpm/config.yaml': 'enablePrePostScripts: false\n'}), {}, ['withpre']],
+		['npm_config_node_options', () => ({}), {npm_config_node_options: NO}, ['dump']],
+		['npm_config_enable_pre_post_scripts', () => ({}), {npm_config_enable_pre_post_scripts: 'false'}, ['withpre']],
+		['pnpm_config_node_options', () => ({}), {pnpm_config_node_options: NO}, ['dump']],
+		['pnpm_config_script_shell', () => ({}), () => ({pnpm_config_script_shell: logsh()}), ['dump']],
+		['the environment against pnpm-workspace.yaml', () => ({'pnpm-workspace.yaml': ws + 'nodeOptions: --max-old-space-size=300\n'}), {npm_config_node_options: NO, pnpm_config_node_options: NO}, ['dump']],
+		['unsafe-perm in the workspace .npmrc', () => ({'.npmrc': 'unsafe-perm=false\n'}), {}, ['dump']],
+	];
+
+	const versions = new Map();
+	const versionOf = (pnpm) => {
+		if (!versions.has(pnpm)) versions.set(pnpm, run(pnpm, ['--version'], {cwd: fx.dir, env: baseEnv()}).stdout.trim());
+		return versions.get(pnpm);
+	};
+
+	for (const [title, files, vars, args, differ = []] of cases) {
+		for (const [name, pnpm] of comparators) {
+			test(`${title} (${name})`, async () => {
+				const version = versionOf(pnpm);
+				assert.match(version, /^\d+\.\d+\.\d+/);
+				const rootPkg = JSON.parse(readFileSync(join(fx.dir, 'package.json'), 'utf8'));
+				const all = {'package.json': JSON.stringify({...rootPkg, packageManager: `pnpm@${version}`}, null, '\t')};
+				for (const [k, v] of Object.entries(files())) all[k.startsWith('~/') ? `home/${k.slice(2)}` : k] = v;
+				await withFiles(fx.dir, all, () => {
+					const inherited = {...(typeof vars === 'function' ? vars() : vars), HOME: home, XDG_CONFIG_HOME: join(home, '.config')};
+					const opts = {cwd: `${fx.dir}/packages/a`, env: baseEnv({...inherited, DUMP_TO: fx.dumpFile}), dumpFile: fx.dumpFile};
+					const p = run(pnpm, pnpmArgs(args), opts);
+					const g = run(grunBin, args, opts);
+					assert.equal(g.status, p.status, `status (pnpm stderr: ${p.stderr.slice(0, 500)}; grun stderr: ${g.stderr.slice(0, 500)})`);
+					assert.ok(p.dumps.length > 0);
+					assert.equal(g.dumps.length, p.dumps.length, 'number of stages that ran');
+					for (let i = 0; i < p.dumps.length; i++) {
+						const [P, G] = [normalize(p.dumps[i], inherited), normalize(g.dumps[i], inherited)];
+						for (const k of differ) delete P.env[k], delete G.env[k];
+						// pnpm 10 overwrites an inherited npm_config_<setting> with its resolved
+						// value (its config dump, spec 3.3: not copied)
+						for (const k of Object.keys(P.env)) if (/^npm_config_(node_options|enable_pre_post_scripts|script_shell)$/.test(k)) delete P.env[k], delete G.env[k];
+						assert.deepEqual(G, P, `stage ${i + 1}`);
+					}
+				});
+			});
+		}
+	}
+
+	for (const [name, pnpm] of comparators) {
+		test(`nodeOptions applies to a binary too (${name})`, async () => {
+			await withFiles(fx.dir, {'pnpm-workspace.yaml': ws + `nodeOptions: ${NO}\n`}, () => {
+				const opts = {cwd: `${fx.dir}/packages/a`, env: baseEnv({NODE_OPTIONS: '--no-warnings', DUMP_TO: fx.dumpFile}), dumpFile: fx.dumpFile};
+				const p = run(pnpm, ['abin'], opts);
+				const g = run(grunBin, ['abin'], opts);
+				assert.equal(p.dumps[0].env.NODE_OPTIONS, NO);
+				assert.equal(g.dumps[0].env.NODE_OPTIONS, NO);
+			});
+		});
 	}
 });

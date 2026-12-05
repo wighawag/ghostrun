@@ -73,6 +73,16 @@ export function fixture() {
 			writeFileSync(join(d, 'trapbin'), '#!/bin/sh\nexec node ../../trap.mjs "$@"\n');
 			chmodSync(join(d, 'trapbin'), 0o755);
 		}
+		// shells for the script-shell setting (D12): each records its flag and the line it
+		// was given in the environment of the command, then runs the line with /bin/sh.
+		// `logsh` is not a Bourne shell to pnpm or ghostrun (the line is passed as it is),
+		// `bash` is (ghostrun writes its explicit exec, pnpm 11.29 its INT trap)
+		const shells = join(dir, 'shells');
+		mkdirSync(shells, {recursive: true});
+		for (const name of ['logsh', 'bash']) {
+			writeFileSync(join(shells, name), `#!/bin/sh\nexport SHELL_NAME="$0" SHELL_FLAG="$1" SHELL_LINE="$2"\nexec /bin/sh "$@"\n`);
+			chmodSync(join(shells, name), 0o755);
+		}
 	}
 	return {
 		dir,
@@ -80,6 +90,29 @@ export function fixture() {
 		trapFile: join(dir, 'trap.jsonl'),
 		cleanup: () => rmSync(dir, {recursive: true, force: true}),
 	};
+}
+
+// write files (relative to `dir`; null removes) for the time of `fn`, then put back
+// what was there
+export async function withFiles(dir, files, fn) {
+	const saved = [];
+	for (const [rel, content] of Object.entries(files)) {
+		const p = join(dir, rel);
+		saved.push([p, existsSync(p) ? readFileSync(p, 'utf8') : null]);
+		if (content === null) rmSync(p, {force: true});
+		else {
+			mkdirSync(dirname(p), {recursive: true});
+			writeFileSync(p, content);
+		}
+	}
+	try {
+		return await fn();
+	} finally {
+		for (const [p, content] of saved.reverse()) {
+			if (content === null) rmSync(p, {force: true});
+			else writeFileSync(p, content);
+		}
+	}
 }
 
 // run synchronously; returns {status, signal, stdout, stderr, dumps}

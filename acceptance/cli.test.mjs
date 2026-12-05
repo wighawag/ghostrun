@@ -1,12 +1,12 @@
 // ghostrun's own behaviour, where there is no pnpm to compare with: listing, usage
-// errors, refused settings (D8), the inherited user agent and execpath (D6), and
+// errors, pnpm settings (D12), the inherited user agent and execpath (D6), and
 // the `ghostrun` name of the same binary.
 
 import assert from 'node:assert/strict';
-import {existsSync, writeFileSync} from 'node:fs';
+import {existsSync} from 'node:fs';
 import {basename, dirname, join} from 'node:path';
 import {after, before, describe, test} from 'node:test';
-import {baseEnv, fixture, grunBin, run} from './lib.mjs';
+import {baseEnv, fixture, grunBin, run, withFiles} from './lib.mjs';
 
 describe('ghostrun on its own', () => {
 	let fx;
@@ -118,19 +118,6 @@ describe('ghostrun on its own', () => {
 			assert.equal(inherited.dumps[0].env.npm_package_name, '@x/a');
 		});
 
-		test('the D8 refusal applies to a binary too', async () => {
-			const {rmSync} = await import('node:fs');
-			const p = join(fx.dir, '.npmrc');
-			writeFileSync(p, 'script-shell=/bin/bash\n');
-			try {
-				const r = run(grunBin, ['abin'], at('packages/a'));
-				assert.equal(r.status, 2);
-				assert.equal(r.dumps.length, 0);
-			} finally {
-				rmSync(p);
-			}
-		});
-
 		test('the listing shows scripts only (D10.10)', () => {
 			const r = run(grunBin, [], at('packages/a'));
 			assert.doesNotMatch(r.stdout, /^ {2}abin$/m);
@@ -150,55 +137,132 @@ describe('ghostrun on its own', () => {
 		});
 	});
 
-	describe('D8: settings that would change what pnpm does are refused', () => {
-		const files = [
-			['.npmrc', 'script-shell=/bin/bash\n', 'script-shell'],
-			['.npmrc', '; comment\nshell-emulator = true\n', 'shell-emulator'],
-			['packages/a/.npmrc', 'enable-pre-post-scripts=false\n', 'enable-pre-post-scripts'],
-			['.npmrc', 'node-options=--max-old-space-size=100\n', 'node-options'],
-			['.npmrc', 'unsafe-perm=true\n', 'unsafe-perm'],
-			['pnpm-workspace.yaml', 'packages:\n  - packages/*\nscriptShell: /bin/bash\n', 'scriptShell'],
-			['pnpm-workspace.yaml', 'packages:\n  - packages/*\nenablePrePostScripts: false\n', 'enablePrePostScripts'],
+	describe('D12: pnpm settings (compare.test.mjs checks the honoured ones against pnpm)', () => {
+		const ws = 'packages:\n  - packages/*\n  - packages/a/sub\n';
+		// the fixture's root package.json, pinned to pnpm 10 (read when the suite runs, the
+		// fixture is copied in `before`)
+		let pm10;
+		const PM10 = 'PM10';
+		const f = (files) => Object.fromEntries(Object.entries(files).map(([k, v]) => [k, v === PM10 ? pm10 : v]));
+		before(async () => {
+			const {readFileSync} = await import('node:fs');
+			pm10 = JSON.stringify({...JSON.parse(readFileSync(join(fx.dir, 'package.json'), 'utf8')), packageManager: 'pnpm@10.28.1'});
+		});
+		const refused = [
+			['pnpm-workspace.yaml', {'pnpm-workspace.yaml': ws + 'shellEmulator: true\n'}],
+			['a pnpm 10 workspace .npmrc', {'.npmrc': '; comment\nshell-emulator = true\n', 'package.json': PM10}],
+			['a pnpm 10 package .npmrc', {'packages/a/.npmrc': 'shell-emulator\n', 'package.json': PM10}],
+			['the environment of pnpm 11', {}, {pnpm_config_shell_emulator: 'true'}],
 		];
-		for (const [file, content, key] of files) {
-			test(`${key} in ${file}`, async () => {
-				const {readFileSync, rmSync} = await import('node:fs');
-				const p = join(fx.dir, file);
-				const before = existsSync(p) ? readFileSync(p, 'utf8') : null;
-				writeFileSync(p, content);
-				try {
-					const r = run(grunBin, ['dump'], at('packages/a'));
+		for (const [where, files, vars = {}] of refused) {
+			test(`shell-emulator=true is refused: ${where}`, async () => {
+				const {readFileSync} = await import('node:fs');
+				const root = readFileSync(join(fx.dir, 'package.json'), 'utf8');
+				await withFiles(fx.dir, f({'package.json': root, ...files}), () => {
+					const r = run(grunBin, ['dump'], {...at('packages/a'), env: {...env, ...vars}});
 					assert.equal(r.status, 2);
-					assert.match(r.stderr, new RegExp(key));
+					assert.match(r.stderr, /shell-emulator/);
 					assert.equal(r.dumps.length, 0);
-				} finally {
-					if (before === null) rmSync(p);
-					else writeFileSync(p, before);
-				}
+				});
 			});
 		}
+
+		test('shell-emulator=false, enable-pre-post-scripts=true: the defaults, accepted', async () => {
+			await withFiles(fx.dir, {'pnpm-workspace.yaml': ws + 'shellEmulator: false\nenablePrePostScripts: true\n'}, () => {
+				const r = run(grunBin, ['withpre'], at('packages/a'));
+				assert.equal(r.status, 0, r.stderr);
+				assert.equal(r.dumps.length, 3);
+			});
+		});
+
+		test('shell-emulator is ignored when script-shell is set (as pnpm)', {skip: process.platform === 'win32'}, async () => {
+			await withFiles(fx.dir, {'pnpm-workspace.yaml': ws + `shellEmulator: true\nscriptShell: ${join(fx.dir, 'shells/logsh')}\n`}, () => {
+				const r = run(grunBin, ['dump'], at('packages/a'));
+				assert.equal(r.status, 0, r.stderr);
+				assert.equal(r.dumps[0].env.SHELL_FLAG, '-c');
+			});
+		});
+
+		test('the refusal applies to a binary too', {skip: process.platform === 'win32'}, async () => {
+			await withFiles(fx.dir, {'pnpm-workspace.yaml': ws + 'shellEmulator: true\n'}, () => {
+				const r = run(grunBin, ['abin'], at('packages/a'));
+				assert.equal(r.status, 2);
+				assert.equal(r.dumps.length, 0);
+			});
+		});
+
 		test('in the package of a nested grun call (the inner grun refuses)', async () => {
-			const {rmSync} = await import('node:fs');
-			const p = join(fx.dir, 'packages/a/.npmrc');
-			writeFileSync(p, 'script-shell=/bin/bash\n');
-			try {
+			await withFiles(fx.dir, f({'packages/a/.npmrc': 'shell-emulator=true\n', 'package.json': PM10}), () => {
 				const r = run(grunBin, ['g:a:dump'], at('.'));
 				assert.equal(r.status, 2);
-				assert.match(r.stderr, /packages\/a\/\.npmrc sets script-shell/);
-			} finally {
-				rmSync(p);
-			}
+				assert.match(r.stderr, /packages\/a\/\.npmrc sets shell-emulator/);
+			});
 		});
+
 		test('a commented setting is not one', async () => {
-			const {rmSync} = await import('node:fs');
-			const p = join(fx.dir, '.npmrc');
-			writeFileSync(p, '# script-shell=/bin/bash\n;unsafe-perm=true\nregistry=https://example.invalid/\n');
-			try {
+			await withFiles(fx.dir, f({'.npmrc': '# shell-emulator=true\n;shell-emulator=true\nregistry=https://example.invalid/\n', 'package.json': PM10}), () => {
 				const r = run(grunBin, ['dump'], at('packages/a'));
-				assert.equal(r.status, 0);
-			} finally {
-				rmSync(p);
+				assert.equal(r.status, 0, r.stderr);
+			});
+		});
+
+		for (const [where, files] of [
+			['.npmrc', {'.npmrc': 'unsafe-perm = true\n'}],
+			['a pnpm 10 .npmrc', {'.npmrc': 'unsafe-perm=false\n', 'package.json': PM10}],
+			['pnpm-workspace.yaml', {'pnpm-workspace.yaml': ws + 'unsafePerm: true\n'}],
+		]) {
+			test(`unsafe-perm is not a setting of pnpm run: ${where}`, async () => {
+				const {readFileSync} = await import('node:fs');
+				const root = readFileSync(join(fx.dir, 'package.json'), 'utf8');
+				const plain = run(grunBin, ['dump'], at('packages/a'));
+				await withFiles(fx.dir, f({'package.json': root, ...files}), () => {
+					const r = run(grunBin, ['dump'], at('packages/a'));
+					assert.equal(r.status, 0, r.stderr);
+					assert.equal(r.stderr, '');
+					assert.deepEqual(r.dumps[0].env, plain.dumps[0].env);
+				});
+			});
+		}
+
+		test('pnpm 11 (no packageManager): an .npmrc setting is ignored, with a note', async () => {
+			await withFiles(fx.dir, {'.npmrc': 'enable-pre-post-scripts=false\nnode-options=--max-old-space-size=200\n'}, () => {
+				const r = run(grunBin, ['withpre'], at('packages/a'));
+				assert.equal(r.status, 0, r.stderr);
+				assert.equal(r.dumps.length, 3);
+				assert.equal(r.dumps[1].env.NODE_OPTIONS, env.NODE_OPTIONS);
+				assert.match(r.stderr, /\.npmrc sets enable-pre-post-scripts, which pnpm 11 ignores/);
+				assert.match(r.stderr, /\.npmrc sets node-options, which pnpm 11 ignores/);
+			});
+		});
+
+		describe('script-shell: the explicit exec only for a Bourne shell', {skip: process.platform === 'win32' && 'the fixture shells are Unix scripts'}, () => {
+			for (const [shell, line] of [
+				['logsh', 'node ../../dump.mjs'],
+				['bash', 'exec node ../../dump.mjs'],
+			]) {
+				test(shell, async () => {
+					await withFiles(fx.dir, {'pnpm-workspace.yaml': ws + `scriptShell: ${join(fx.dir, 'shells', shell)}\n`}, () => {
+						const r = run(grunBin, ['dump'], at('packages/a'));
+						assert.equal(r.status, 0, r.stderr);
+						assert.equal(r.dumps[0].env.SHELL_FLAG, '-c');
+						assert.equal(r.dumps[0].env.SHELL_LINE, line);
+					});
+				});
 			}
+			test('a name is looked up in the script PATH', async () => {
+				await withFiles(fx.dir, {'pnpm-workspace.yaml': ws + 'scriptShell: logsh\n'}, () => {
+					const r = run(grunBin, ['dump'], {...at('packages/a'), env: {...env, PATH: `${join(fx.dir, 'shells')}:${env.PATH}`}});
+					assert.equal(r.status, 0, r.stderr);
+					assert.equal(r.dumps[0].env.SHELL_LINE, 'node ../../dump.mjs');
+				});
+			});
+			test('a shell that does not exist: status 127', async () => {
+				await withFiles(fx.dir, {'pnpm-workspace.yaml': ws + 'scriptShell: /nonexistent/shell\n'}, () => {
+					const r = run(grunBin, ['dump'], at('packages/a'));
+					assert.equal(r.status, 127);
+					assert.equal(r.dumps.length, 0);
+				});
+			});
 		});
 	});
 

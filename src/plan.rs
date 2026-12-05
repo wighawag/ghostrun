@@ -16,8 +16,9 @@ pub struct Stage {
 
 #[derive(Debug)]
 pub enum Run {
-    /// `sh -c <line>` (Windows: `%ComSpec% /d /s /c <line>`)
-    Shell(String),
+    /// `sh -c <line>` (Windows: `%ComSpec% /d /s /c <line>`), or `<shell> -c <line>`
+    /// with the `script-shell` setting (D12)
+    Shell { line: String, shell: Option<String> },
     /// a binary of `node_modules/.bin` (D10), executed directly with these arguments
     Bin {
         path: PathBuf,
@@ -30,7 +31,7 @@ impl Stage {
     /// For messages: the line, or the binary and its arguments.
     pub fn describe(&self) -> String {
         match &self.run {
-            Run::Shell(line) => line.clone(),
+            Run::Shell { line, .. } => line.clone(),
             Run::Bin { path, args, .. } => append_args(&path.to_string_lossy(), args),
         }
     }
@@ -50,16 +51,25 @@ pub fn workspace_root(dir: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// The stages to run, and notes for the user about settings (D12).
+pub struct Plan {
+    pub stages: Vec<Stage>,
+    pub notes: Vec<String>,
+}
+
 pub fn plan(
     pkg_dir: &Path,
     name: &str,
     args: &[String],
     init_cwd: &Path,
     inherited: &Env,
-) -> Result<Vec<Stage>, PlanError> {
+) -> Result<Plan, PlanError> {
     let manifest = Manifest::load(pkg_dir).map_err(PlanError::NotFound)?;
     let root = workspace_root(pkg_dir);
-    settings::check(pkg_dir, root.as_deref()).map_err(PlanError::Refused)?;
+    let resolved =
+        settings::resolve(pkg_dir, root.as_deref(), inherited).map_err(PlanError::Refused)?;
+    let notes = resolved.notes;
+    let settings = resolved.settings;
 
     let ctx = Ctx {
         pkg_dir,
@@ -67,6 +77,7 @@ pub fn plan(
         manifest: &manifest,
         init_cwd,
         inherited,
+        settings: &settings,
     };
     let main = match manifest.script(name) {
         Some(s) => s.to_string(),
@@ -76,15 +87,18 @@ pub fn plan(
         None => {
             // D10: the binary of that name, without pre/post stages or lifecycle variables
             if let Some(path) = find_bin(name, &bin_dirs(pkg_dir, ctx.root)) {
-                return Ok(vec![Stage {
-                    dir: pkg_dir.to_path_buf(),
-                    env: ctx.with_exec_name(ctx.base_env()),
-                    run: Run::Bin {
-                        path,
-                        name: name.to_string(),
-                        args: args.to_vec(),
-                    },
-                }]);
+                return Ok(Plan {
+                    stages: vec![Stage {
+                        dir: pkg_dir.to_path_buf(),
+                        env: ctx.with_exec_name(ctx.base_env()),
+                        run: Run::Bin {
+                            path,
+                            name: name.to_string(),
+                            args: args.to_vec(),
+                        },
+                    }],
+                    notes,
+                });
             }
             let names: Vec<&str> = manifest.scripts().iter().map(|(k, _)| *k).collect();
             return Err(PlanError::NotFound(format!(
@@ -102,6 +116,7 @@ pub fn plan(
     let pre = format!("pre{name}");
     let post = format!("post{name}");
     if let Some(line) = manifest.script(&pre)
+        && settings.pre_post
         && !main.contains(&pre)
     {
         stages.extend(ctx.stage(&pre, line));
@@ -110,11 +125,12 @@ pub fn plan(
     stages.extend(ctx.stage(name, &append_args(&main, args)));
 
     if let Some(line) = manifest.script(&post)
+        && settings.pre_post
         && !main.contains(&post)
     {
         stages.extend(ctx.stage(&post, line));
     }
-    Ok(stages)
+    Ok(Plan { stages, notes })
 }
 
 struct Ctx<'a> {
@@ -123,6 +139,7 @@ struct Ctx<'a> {
     manifest: &'a Manifest,
     init_cwd: &'a Path,
     inherited: &'a Env,
+    settings: &'a settings::Settings,
 }
 
 impl Ctx<'_> {
@@ -134,7 +151,10 @@ impl Ctx<'_> {
         Some(Stage {
             dir: self.pkg_dir.to_path_buf(),
             env: self.env(event, line),
-            run: Run::Shell(line.to_string()),
+            run: Run::Shell {
+                line: line.to_string(),
+                shell: self.settings.script_shell.clone(),
+            },
         })
     }
 
@@ -174,6 +194,11 @@ impl Ctx<'_> {
         if let Some(node) = node {
             env.set("NODE", node.clone());
             env.set("npm_node_execpath", node);
+        }
+        // `node-options` (D12): replaces an inherited NODE_OPTIONS, for scripts and
+        // binaries alike (measured: pnpm run and pnpm's exec)
+        if let Some(o) = &self.settings.node_options {
+            env.set("NODE_OPTIONS", o);
         }
         env
     }

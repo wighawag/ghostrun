@@ -6,7 +6,7 @@ use std::process::{Command, ExitStatus};
 
 fn command(stage: &Stage) -> Command {
     let mut cmd = match &stage.run {
-        Run::Shell(line) => shell_command(stage, line),
+        Run::Shell { line, shell } => shell_command(stage, line, shell.as_deref()),
         Run::Bin { path, name, args } => bin_command(path, name, args),
     };
     cmd.current_dir(&stage.dir)
@@ -38,29 +38,84 @@ fn bin_command(path: &std::path::Path, _name: &str, args: &[String]) -> Command 
     cmd
 }
 
-fn shell_command(stage: &Stage, line: &str) -> Command {
+/// The basename of a shell path, lower-cased, without `.exe`.
+fn shell_basename(shell: &str) -> String {
+    let base = shell
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(shell)
+        .to_ascii_lowercase();
+    base.strip_suffix(".exe")
+        .map(str::to_string)
+        .unwrap_or(base)
+}
+
+/// pnpm's `BOURNE_SHELLS`: the shells the explicit `exec` of `src/shell.rs` is written
+/// for (D12: any other `script-shell` gets the line as it is).
+#[cfg(unix)]
+fn is_bourne(shell: &str) -> bool {
+    matches!(
+        shell_basename(shell).as_str(),
+        "sh" | "dash" | "bash" | "ash" | "zsh" | "ksh" | "mksh"
+    )
+}
+
+fn shell_command(stage: &Stage, line: &str, script_shell: Option<&str>) -> Command {
     let mut cmd;
     #[cfg(unix)]
     {
-        // `sh` from the stage's PATH, as Node's spawn finds it for pnpm
-        let sh = crate::env::which("sh", stage.env.path()).unwrap_or_else(|| "/bin/sh".into());
-        cmd = Command::new(sh);
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.arg0("sh");
+        use std::os::unix::process::CommandExt;
+        match script_shell {
+            None => {
+                // `sh` from the stage's PATH, as Node's spawn finds it for pnpm
+                let sh =
+                    crate::env::which("sh", stage.env.path()).unwrap_or_else(|| "/bin/sh".into());
+                cmd = Command::new(sh);
+                cmd.arg0("sh");
+                cmd.arg("-c").arg(crate::shell::exec_last_command(line));
+            }
+            Some(shell) => {
+                // as Node's spawn: a name through the stage's PATH, a path relative to
+                // the package directory
+                let program = if shell.contains('/') {
+                    stage.dir.join(shell)
+                } else {
+                    crate::env::which(shell, stage.env.path()).unwrap_or_else(|| shell.into())
+                };
+                cmd = Command::new(program);
+                cmd.arg0(shell);
+                let line = if is_bourne(shell) {
+                    crate::shell::exec_last_command(line)
+                } else {
+                    line.to_string()
+                };
+                cmd.arg("-c").arg(line);
+            }
         }
-        cmd.arg("-c").arg(crate::shell::exec_last_command(line));
     }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let comspec = stage
-            .env
-            .get("ComSpec")
-            .map(|s| s.to_os_string())
-            .unwrap_or_else(|| "cmd".into());
-        cmd = Command::new(comspec);
-        cmd.raw_arg("/d /s /c").raw_arg(line);
+        match script_shell {
+            // pnpm's selectShell: cmd keeps `/d /s /c` and verbatim arguments
+            None => {
+                let comspec = stage
+                    .env
+                    .get("ComSpec")
+                    .map(|s| s.to_os_string())
+                    .unwrap_or_else(|| "cmd".into());
+                cmd = Command::new(comspec);
+                cmd.raw_arg("/d /s /c").raw_arg(line);
+            }
+            Some(shell) if matches!(shell_basename(shell).as_str(), "cmd") => {
+                cmd = Command::new(shell);
+                cmd.raw_arg("/d /s /c").raw_arg(line);
+            }
+            Some(shell) => {
+                cmd = Command::new(shell);
+                cmd.arg("-c").arg(line);
+            }
+        }
     }
     cmd
 }
